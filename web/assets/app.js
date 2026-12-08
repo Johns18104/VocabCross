@@ -87,6 +87,9 @@
   const REPO = "https://api.github.com/repos/Johns18104/VocabCross/contents/";
   const MIRROR = ["https://gcore.jsdelivr.net/gh/Johns18104/VocabCross@main/",
                   "https://fastly.jsdelivr.net/gh/Johns18104/VocabCross@main/"];
+  /* 第三条路：raw.githubusercontent.com。没有匿名限额（api.github.com 是每 IP 每小时 60 次，
+     在共享出口的网络上很容易撞满），也带 CORS；国内不少网络连不通，所以只当备胎。 */
+  const RAW = "https://raw.githubusercontent.com/Johns18104/VocabCross/main/";
   // 分片重新划分过一次（350KB → 96KB），同名文件里装的已经不是同一批文章，
   // 旧的 localStorage 缓存必须作废，否则会拿着 s/0.json 的旧内容找不到 id。
   const DB_CACHE = "vc_idx2";
@@ -123,6 +126,10 @@
       });
   }
 
+  function viaRaw(path, ms) {
+    return timed(RAW + path + "?r=" + Math.floor(Date.now() / 6e5), ms).then(asJSON);
+  }
+
   async function getJSON(rel, cacheKey) {
     const path = rel.split("?")[0];
     const keep = (d) => {
@@ -133,8 +140,9 @@
     try {
       return keep(await Promise.any([timed(MIRROR[0] + path, 9000).then(asJSON), viaApi(path, 20000)]));
     } catch (e) {}
-    // 第二轮：备用 CDN 节点 → 页面同目录的副本（离线也能读）
+    // 第二轮：备用 CDN 节点 → raw.githubusercontent → 页面同目录的副本（离线也能读）
     for (const fn of [() => timed(MIRROR[1] + path, 9000).then(asJSON),
+                      () => viaRaw(path, 12000),
                       () => timed(path + "?v=" + Date.now(), 15000).then(asJSON)]) {
       try { return keep(await fn()); } catch (e) {}
     }
@@ -150,37 +158,63 @@
   function applyIndex(d) {
     if (!d || !d.articles || !d.articles.length) return false;
     const before = shardPaths(DB);
+    const prev = DB.articles.length ? new Map(DB.articles.map((a) => [a.id, a])) : null;
     DB = d;
     if (before && before !== shardPaths(d)) {
       Object.keys(shardMem).forEach((k) => delete shardMem[k]);
       d.articles.forEach((a) => { a._tried = false; a._apiTried = false; });
       dropShardCaches();
     }
+    /* 索引被校准（CDN 旧版 → API 权威版）时，DB 里的文章对象全是重新建的，正文就丢了——
+       原来会因此再去请求一次分片，运气不好就落到「正文没取到」。已经拉到手的正文按 id
+       搬过去，换索引不动正在读的这一篇。 */
+    if (prev) d.articles.forEach((a) => { const o = prev.get(a.id); if (o && o.body) a.body = o.body; });
     return true;
   }
 
   async function loadIndex() {
     try { applyIndex(JSON.parse(localStorage.getItem(DB_CACHE) || "null")); } catch (e) {}
 
-    const paint = timed(MIRROR[0] + "data/index.json", 9000).then(asJSON).catch(() => null);
-    const auth = viaApi("data/index.json", 20000).catch(() => null);
+    const paint = timed(MIRROR[0] + "data/index.json", 9000).then(asJSON).then((d) => ({ src: "cdn", d })).catch(() => null);
+    const auth = viaApi("data/index.json", 20000).then((d) => ({ src: "api", d })).catch(() => null);
+    const raw = viaRaw("data/index.json", 12000).then((d) => ({ src: "raw", d })).catch(() => null);
+    const ok = (p) => p.then((v) => { if (!v) throw new Error("none"); return v; });
 
-    const first = await paint;
-    if (first && applyIndex(first)) route();
+    /* 谁先到用谁，但要记住是谁：分片路径就写在索引里，而 jsDelivr 的旧副本可能停在一周前，
+       拿它去请求分片必然 404（而且要把三条链路的超时全等完）。API 那份是权威的，
+       它先到就直接用它、不再校准——实测境内它常常比 CDN 还快。 */
+    let first = null;
+    try { first = await Promise.any([ok(paint), ok(auth), ok(raw)]); } catch (e) {}
+    if (first && applyIndex(first.d)) route();
+    if (first && first.src !== "cdn") {
+      try { localStorage.setItem(DB_CACHE, JSON.stringify(first.d)); } catch (e) {}
+      return;
+    }
 
     const good = await auth;
-    if (good && shardPaths(good)) {
-      const changed = first ? shardPaths(good) !== shardPaths(first) : false;
-      if (applyIndex(good) && changed) route();   // 分片路径变了才重画，否则不打扰阅读
-      try { localStorage.setItem(DB_CACHE, JSON.stringify(good)); } catch (e) {}
+    if (good && shardPaths(good.d)) {
+      const changed = first ? shardPaths(good.d) !== shardPaths(first.d) : false;
+      if (applyIndex(good.d) && changed) route();   // 分片路径变了才重画，否则不打扰阅读
+      try { localStorage.setItem(DB_CACHE, JSON.stringify(good.d)); } catch (e) {}
     } else if (!DB.articles.length) {
-      /* CDN 与 API 都不通（断网、被墙、file:// 直接打开）时，退回页面同目录那份副本。
+      /* CDN 与 API 都不通（断网、被墙、接口限额）时，退回页面同目录那份副本。
          以前只给正文分片留了这条路，索引没有——结果库明明在本地，首页还是那句「正在载入」。 */
       try {
         const local = asJSON(await timed("data/index.json?v=" + Date.now(), 15000));
         if (applyIndex(local)) route();
       } catch (e) {}
+      if (!DB.articles.length) loadFail();     // 全都不通，别让人对着「正在载入」干等
     }
+  }
+
+  function loadFail() {
+    document.body.innerHTML = `<div class="wrap" style="padding-top:72px;color:var(--ink3);font-size:14px;line-height:1.9">
+      文章库没载入成功。<br>
+      <button class="ghost" id="ldBtn" style="margin-top:10px">重试</button>
+      <div style="font-size:12px;padding-top:14px">这个页面若是用 file:// 双击打开的，浏览器不允许它读同目录的数据文件，请用本地服务或线上地址。</div>
+    </div>`;
+    const b = $("#ldBtn");
+    if (b) b.onclick = () => { document.body.innerHTML = `<div class="wrap" style="padding-top:80px;color:var(--ink3);font-size:14px">正在载入文章库…</div>`; loadIndex(); };
   }
 
   /* 正文按分片懒加载：打开某篇时才拉它所在的那一片，读完缓存在内存 + localStorage */
@@ -188,11 +222,14 @@
      索引说这篇在第 N 片、而本地/缓存的那一片里找不到它，就是碰上了这种情况——
      直接问 API 要一次同一片，不走 CDN。 */
   async function refetchShard(file, key) {
-    try {
-      const fresh = await viaApi("data/" + file, 20000);
-      if (key && fresh) { try { localStorage.setItem(key, JSON.stringify(fresh)); } catch (e) {} }
-      return fresh;
-    } catch (e) { return null; }
+    for (const ask of [() => viaApi("data/" + file, 20000), () => viaRaw("data/" + file, 15000)]) {
+      try {
+        const fresh = await ask();
+        if (key && fresh) { try { localStorage.setItem(key, JSON.stringify(fresh)); } catch (e) {} }
+        return fresh;
+      } catch (e) {}
+    }
+    return null;
   }
 
   async function ensureBody(a) {
@@ -212,6 +249,16 @@
     let full = pack && (pack.articles || []).find((x) => x.id === a.id);
     if (!full && !a._apiTried) {
       a._apiTried = true;
+      /* 索引旧了：CDN 那份指着的是上一版分片（同一个文件里装的已经不是这批文章，或者干脆 404）。
+         先问一次权威索引——路径变了就换库重画，省得在旧路径上把三条链路都等一遍。 */
+      const freshIdx = await viaApi("data/index.json", 20000).catch(() => null)
+        || await viaRaw("data/index.json", 12000).catch(() => null);
+      const nowSh = freshIdx && (freshIdx.shards || []).find((s) => s.ids.includes(a.id));
+      if (nowSh && nowSh.file !== sh.file && applyIndex(freshIdx)) {
+        try { localStorage.setItem(DB_CACHE, JSON.stringify(freshIdx)); } catch (e) {}
+        route();
+        return a;
+      }
       const fresh = await refetchShard(sh.file, key);
       if (fresh) {
         shardMem[sh.file] = fresh;
@@ -230,10 +277,16 @@
   }
   loadIndex();
 
-  /* ---------------- 路由 ---------------- */
+  /* ---------------- 路由 ----------------
+     每画一次页面就换一个号。异步的正文/题目回来时先对号——页面早换了人，就别再往上写。
+     之前就是缺这个：换索引时重画过一次，而旧那一次的取正文请求最后才失败回来，
+     把已经画好的正文整页换成「正文没取到」，看起来就是「正文闪一下又没了」。 */
+  let renderGen = 0;
+
   function route() {
     const h = location.hash.replace(/^#/, "") || "/";
     const [, page, id] = h.split("/");
+    renderGen++;
     if (scrollHandler) { window.removeEventListener("scroll", scrollHandler); scrollHandler = null; }
     window.scrollTo(0, 0);
     closePop(); closeSel();
@@ -603,14 +656,43 @@
     </div>`;
   }
 
+  /* 正文真的拿不到时：给重试和一条出口，别只让人「刷新一次试试」。 */
+  function readerFail(a) {
+    document.body.innerHTML = `${navBar("")}
+    <div class="reader">
+      <div class="sub" style="padding:56px 0 14px">正文没取到。这一片多半还没同步过来。</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <button class="ghost" id="rtBtn">重试</button>
+        <a href="${esc(a.url)}" target="_blank" rel="noopener"><button class="ghost">先读原文 ↗</button></a>
+      </div>
+      <div class="sub" style="color:var(--ink3);font-size:12px;padding-top:16px">
+        如果这个页面是用 file:// 直接双击打开的，浏览器不允许它读同目录的数据文件，请用本地服务或线上地址打开。
+      </div>
+    </div>`;
+    bindChrome();
+    const b = $("#rtBtn");
+    if (b) b.onclick = () => {
+      const sh = (DB.shards || []).find((s) => s.ids.includes(a.id));
+      if (sh) { delete shardMem[sh.file]; try { localStorage.removeItem(SHARD_CACHE + sh.file); } catch (e) {} }
+      a._tried = false; a._apiTried = false;
+      viewReader(a.id);
+    };
+  }
+
   function viewReader(id) {
+    const gen = renderGen;
     const a = DB.articles.find((x) => x.id === id);
     if (!a) { location.hash = "/"; return; }
     if (!a.body) {
       document.body.innerHTML = readerSkeleton(a);
       bindChrome();
-      ensureBody(a).then(() => (a.body ? viewReader(id) : (document.body.innerHTML =
-        `${navBar("")}<div class="reader"><div class="sub" style="padding:60px 0">正文没取到。网络可能断了，刷新一次试试。</div></div>`)));
+      ensureBody(a).then(() => {
+        if (gen !== renderGen) return;         // 这一页已经被重画过了，别插手
+        if (!a.body) return readerFail(a);
+        const cur = DB.articles.find((x) => x.id === id);
+        if (cur && !cur.body) cur.body = a.body;   // 索引刚被换掉时，把正文挂到新的那个对象上
+        viewReader(id);
+      });
       return;
     }
     readArticle = a; readStart = now(); lookedUp = 0;

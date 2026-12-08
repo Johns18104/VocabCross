@@ -479,14 +479,17 @@ def emit(articles, links):
     分片放在「版本目录」下，是有原因的：前端优先走 jsDelivr（境内快 5 倍），
     而 CDN 对同一路径有小时级缓存，purge 也不一定当场生效。
     每次重排都会换路径，旧内容永远不会顶替新内容——缓存过期这件事就此消失。
-    代价是旧版本目录要在写盘时清掉，否则仓库里会攒一堆没人读的分片。"""
+    但上一版目录要留着（只留一版）：CDN 送来的索引可能还是上一次的，它指着上一版路径，
+    留着就还能读；全删了就是 404，前端只能干等 API 重新校准。"""
     ver = time.strftime("%Y%m%d%H%M")
-    for name in os.listdir(SHARD_DIR) if os.path.isdir(SHARD_DIR) else []:
-        p = os.path.join(SHARD_DIR, name)
-        if os.path.isdir(p):
-            shutil.rmtree(p, ignore_errors=True)
-        elif name.endswith(".json"):
-            os.remove(p)
+    if os.path.isdir(SHARD_DIR):
+        olds = sorted(n for n in os.listdir(SHARD_DIR) if os.path.isdir(os.path.join(SHARD_DIR, n)))
+        for name in olds[:-1]:                    # 只留最近的一版，更早的删掉
+            shutil.rmtree(os.path.join(SHARD_DIR, name), ignore_errors=True)
+        for name in os.listdir(SHARD_DIR):
+            p = os.path.join(SHARD_DIR, name)
+            if os.path.isfile(p) and name.endswith(".json"):
+                os.remove(p)
     os.makedirs(os.path.join(SHARD_DIR, ver), exist_ok=True)
 
     arts = sorted(articles, key=lambda a: a["id"])

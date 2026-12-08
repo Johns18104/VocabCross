@@ -8,10 +8,10 @@ vocabcross/
 ├── gen_quiz.py           读后自测题库生成（LLM）
 ├── lexicon.json          ECDICT 提取的考试词表
 ├── data/index.json       文章元数据（首页只读这个）
-├── data/s/N.json         正文分片，每片 <350KB
+├── data/s/<版本>/N.json  正文分片，每片 <96KB（留上一版目录）
 ├── data/q/               题库分片 + 索引
 ├── web/                  前端，发布到 WorkBuddy 云的目录
-└── .github/workflows/    daily.yml 抓取（每天 07:00）/ quiz.yml 出题（每 2 小时）
+└── .github/workflows/    daily.yml 抓取（每天 07:00）/ quiz.yml 出题（每小时 20 篇）
 ```
 
 单文件一律压在 GitHub contents API 的 1MB 返回上限以内，所以文章库拆成
@@ -114,12 +114,20 @@ python tools/refilter.py --apply   # 真删：索引、正文分片、对应题�
 
 - 分片按 350KB 切，打开任意一篇都要整包下载 350KB。境内到 api.github.com 实测
   只有 20–40KB/s，一趟十三四秒。现在按 96KB 切（每片十来篇），同一带宽下约 3 秒。
-- 前端现在同时向 jsDelivr（gcore 节点，境内 120KB/s 左右）和 api.github.com 发请求，
-  谁先回用谁。**索引例外**：索引里写着分片路径，拿到旧索引就会去请求已经不存在的分片，
-  所以索引是「CDN 先画、API 校准」两段式。
+- 前端现在同时向 jsDelivr（gcore 节点，境内 120KB/s 左右）、api.github.com、
+  raw.githubusercontent 发请求，谁先回用谁，并记住是谁先回的：**索引里写着分片路径**，
+  CDN 那份可能停在几天前（jsDelivr 对固定路径的小时级缓存，purge 也不一定当场生效），
+  所以索引只要不是 API 那份，就再等 API 校准一次。
 - 分片放在版本目录里（`data/s/<版本>/N.json`），路径随内容变，CDN 缓存过期这件事
-  就与正确性无关了；push 之后 workflow 还会顺手 purge 一次。
+  就与正确性无关了；push 之后 workflow 还会顺手 purge 一次。仓库里留上一版分片目录
+  （只留一版），这样万一拿着旧索引，也还能读出正文，不至于 404。
 - 正文没到之前先摆骨架（标题、难度、来源取自已加载的索引），不再是一行「正在载入正文…」。
+- 异步回来的东西先对号（每次画页面换一个号）：页面已经换人了就不再往上写。换索引时
+  会重画一次，旧那次的请求最后才失败回来，曾经把已经画好的正文换成「正文没取到」——
+  看到的就是正文闪一下又没了。
+- 真的取不到才报错，并且给「重试」；库整个载入不了也给「重试」，不会让人对着
+  「正在载入文章库」干等。api.github.com 匿名限额是每 IP 每小时 60 次，撞满了就
+  自动落到 raw 那条路。
 
 ## 全部文章
 
