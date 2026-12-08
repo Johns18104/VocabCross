@@ -309,6 +309,18 @@ ok 为 false 时 why 用一句中文说明问题。不要客套，判断要严�
     return {v.get("i"): v for v in (data or {}).get("verdicts", [])}
 
 
+# 各家模型给的题型名不统一（vocabulary / main_idea / inference ...），统一压回四个标准值，
+# 否则前端 QTYPE 查不到、题目标签会露出英文原文。
+TYPE_ALIAS = {"detail": "detail", "vocabulary": "vocab", "vocab": "vocab", "word": "vocab",
+              "wordmeaning": "vocab", "mainidea": "main", "main": "main", "gist": "main",
+              "inference": "infer", "infer": "infer", "reference": "ref", "ref": "ref",
+              "pronoun": "ref"}
+
+
+def canon_type(t):
+    return TYPE_ALIAS.get(re.sub(r"[^a-z]", "", str(t or "").lower()), "detail")
+
+
 def sanitize(article, items, verdicts):
     body_n = norm("\n\n".join(article["body"]))
     ok = []
@@ -326,7 +338,7 @@ def sanitize(article, items, verdicts):
         if v and not v.get("ok", True):
             print(f"    drop q{k}: {str(v.get('why'))[:60]}", flush=True)
             continue
-        ok.append({"type": it.get("type", "detail"), "stem": it["stem"].strip(),
+        ok.append({"type": canon_type(it.get("type")), "stem": it["stem"].strip(),
                    "options": opts, "answer": ans, "evidence": ev,
                    "explain": it["explain"].strip()})
     return ok
