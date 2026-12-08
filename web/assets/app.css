@@ -3,7 +3,7 @@
   --ink:#1c1d21; --ink2:#6b6a66; --ink3:#9a9892;
   --accent:#2c6e5b; --accent-soft:#e7f0ec;
   --hl-y:#ffe9a8; --hl-g:#c8ecd4; --hl-b:#cfe3f7; --hl-p:#f0d0e8;
-  --vhit:#fff6d6; --radius:10px;
+  --vhit:#fff6d6; --vhit-bd:#e6cd8c; --radius:10px;
   --fs:19px; --lh:1.95;
   --sans:-apple-system,BlinkMacSystemFont,"SF Pro SC","PingFang SC","Segoe UI",Inter,system-ui,sans-serif;
   --serif:"Iowan Old Style","New York",Charter,Georgia,"Times New Roman",serif;
@@ -13,7 +13,7 @@ html[data-theme="dark"]{
   --ink:#e8e6e1; --ink2:#9b998f; --ink3:#6e6c65;
   --accent:#5fb99f; --accent-soft:#1d2b27;
   --hl-y:#5c4d1c; --hl-g:#25452f; --hl-b:#20364b; --hl-p:#452742;
-  --vhit:#3a3116;
+  --vhit:#3a3116; --vhit-bd:#7d672b;
 }
 *{box-sizing:border-box}
 html,body{margin:0;padding:0}
@@ -105,8 +105,16 @@ article p{font-family:var(--serif);font-size:var(--fs);line-height:var(--lh);mar
 article p:first-letter{}
 .hl{border-radius:2px;padding:1px 0;cursor:pointer}
 .hl.y{background:var(--hl-y)} .hl.g{background:var(--hl-g)} .hl.b{background:var(--hl-b)} .hl.p{background:var(--hl-p)}
-.hl.hasnote{border-bottom:1.5px solid var(--accent)}
-.vhit{background:var(--vhit);border-bottom:1px dashed color-mix(in srgb,var(--accent) 40%,transparent);border-radius:2px}
+/* 下划线与删除线不铺底色，免得和底色标记抢同一块视觉 */
+.hl.u{border-bottom:1.6px solid var(--accent);border-radius:0}
+.hl.st{text-decoration:line-through;text-decoration-color:color-mix(in srgb,var(--ink) 55%,transparent);text-decoration-thickness:1.5px}
+.hl.hasnote::after{content:"◦";font-size:.72em;color:var(--accent);vertical-align:.35em;margin-left:1px}
+/* 生词框：不是铺一层淡色，是把它圈出来，扫读时一眼能找到 */
+.vhit{
+  border:1px solid var(--vhit-bd);background:color-mix(in srgb,var(--vhit) 45%,transparent);
+  border-radius:4px;padding:0 2px;margin:0 -2px;cursor:pointer;
+}
+.vhit:hover{border-color:var(--accent)}
 .lic{font-size:12px;color:var(--ink3);line-height:1.7;margin-top:34px;padding-top:18px;border-top:1px solid var(--line)}
 
 /* lookup popup */
@@ -122,11 +130,29 @@ article p:first-letter{}
 .pop .ctx{font-size:12px;color:var(--ink2);font-family:var(--serif);font-style:italic;margin-top:8px;line-height:1.6;max-height:64px;overflow:auto}
 
 /* toolbar bottom */
-.selbar{position:fixed;z-index:70;display:none;gap:4px;background:var(--card);border:1px solid var(--line);border-radius:11px;padding:5px;box-shadow:0 10px 30px rgba(0,0,0,.16)}
+.selbar{position:fixed;z-index:70;display:none;gap:4px;background:var(--card);border:1px solid var(--line);border-radius:11px;padding:5px;box-shadow:0 10px 30px rgba(0,0,0,.16);max-width:calc(100vw - 16px);overflow-x:auto;scrollbar-width:none}
+.selbar::-webkit-scrollbar{display:none}
 .selbar.show{display:flex}
-.selbar button{width:30px;height:30px;border-radius:7px;border:none;padding:0;display:grid;place-items:center;background:transparent}
+.selbar button{width:30px;height:30px;border-radius:7px;border:none;padding:0;display:grid;place-items:center;background:transparent;flex:0 0 auto}
+.selbar button:hover{background:var(--muted)}
 .selbar .dot{width:16px;height:16px;border-radius:50%;border:1px solid rgba(0,0,0,.1)}
-.selbar .sep{width:1px;background:var(--line);margin:4px 2px}
+.selbar .sep{width:1px;background:var(--line);margin:4px 2px;flex:0 0 auto}
+/* 动作按钮带字：五角星到底加什么，得让人一眼看出来 */
+.selbar button.txt{width:auto;padding:0 9px;font-size:12px;color:var(--ink2)}
+.selbar button.txt:hover{color:var(--ink)}
+.selbar .gly{font-size:13px;font-weight:600;color:var(--ink2)}
+.selbar .gly.u{text-decoration:underline;text-underline-offset:2px}
+.selbar .gly.s{text-decoration:line-through}
+.pop .hlstyle{display:flex;gap:6px;margin:0 0 10px}
+.pop .hlstyle button{padding:4px 10px;font-size:12px}
+.pop .hlstyle button.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+/* 390px 放整条工具条会差一点，缩一圈就够，不用横向滚动 */
+@media(max-width:480px){
+  .selbar{gap:2px;padding:4px}
+  .selbar button{width:26px;height:26px}
+  .selbar .dot{width:14px;height:14px}
+  .selbar button.txt{padding:0 6px;font-size:11.5px}
+}
 
 /* list pages */
 .page{padding:30px 0 60px}

@@ -173,6 +173,13 @@
       const changed = first ? shardPaths(good) !== shardPaths(first) : false;
       if (applyIndex(good) && changed) route();   // 分片路径变了才重画，否则不打扰阅读
       try { localStorage.setItem(DB_CACHE, JSON.stringify(good)); } catch (e) {}
+    } else if (!DB.articles.length) {
+      /* CDN 与 API 都不通（断网、被墙、file:// 直接打开）时，退回页面同目录那份副本。
+         以前只给正文分片留了这条路，索引没有——结果库明明在本地，首页还是那句「正在载入」。 */
+      try {
+        const local = asJSON(await timed("data/index.json?v=" + Date.now(), 15000));
+        if (applyIndex(local)) route();
+      } catch (e) {}
     }
   }
 
@@ -637,13 +644,17 @@
       <section class="quiz" id="quizbox"></section>
     </div>
     <div class="selbar" id="selbar">
-      <button data-c="y"><span class="dot" style="background:var(--hl-y)"></span></button>
-      <button data-c="g"><span class="dot" style="background:var(--hl-g)"></span></button>
-      <button data-c="b"><span class="dot" style="background:var(--hl-b)"></span></button>
-      <button data-c="p"><span class="dot" style="background:var(--hl-p)"></span></button>
+      <button data-c="y" title="黄色底"><span class="dot" style="background:var(--hl-y)"></span></button>
+      <button data-c="g" title="绿色底"><span class="dot" style="background:var(--hl-g)"></span></button>
+      <button data-c="b" title="蓝色底"><span class="dot" style="background:var(--hl-b)"></span></button>
+      <button data-c="p" title="粉色底"><span class="dot" style="background:var(--hl-p)"></span></button>
       <div class="sep"></div>
-      <button data-a="word" title="查词">Aa</button>
-      <button data-a="card" title="存为论点卡">★</button>
+      <button data-t="u" title="下划线"><span class="gly u">U</span></button>
+      <button data-t="s" title="删除线"><span class="gly s">S</span></button>
+      <div class="sep"></div>
+      <button class="txt" data-a="word" title="查这个词">查词</button>
+      <button class="txt" data-a="vocab" title="加进生词本">＋生词</button>
+      <button class="txt" data-a="card" title="存为论点卡">★论点</button>
     </div>
     <div class="pop" id="pop"></div>`;
     bindChrome();
@@ -660,9 +671,10 @@
       setTimeout(() => { window.scrollTo(0, back.y); toast("接着上次的位置"); }, 80);
     }
 
-    loadDict().then(() => {
-      if (S.vhit) a.body.forEach((p, i) => renderPara(a, i));
-    });
+    /* 词典是异步来的，第一遍画的时候还没有词形还原，标不出生词。
+       拿到词典就整篇重画一次——不然「生词重逢」关着时，这篇里刚收的词
+       下次打开这篇看不到框。 */
+    loadDict().then(() => a.body.forEach((p, i) => renderPara(a, i)));
   }
 
   /* ---------------- 读后自测 ----------------
@@ -911,17 +923,19 @@ ${cfg.hint}
     if (!el) return;
     const text = a.body[i];
     const decos = [];
-    // 生词重逢
-    if (S.vhit && DICT && Object.keys(VOCAB).length) {
+    /* 生词：生词重逢开着就全篇框；关着也把「这篇里刚收的词」框出来——
+       刚加进生词本，总得在当前这篇里马上看见它。 */
+    if (DICT && Object.keys(VOCAB).length) {
       const re = /[A-Za-z][A-Za-z'-]*/g;
       let m;
       while ((m = re.exec(text))) {
         const l = lemma(m[0]);
-        if (VOCAB[l]) decos.push({ s: m.index, e: m.index + m[0].length, k: "v" });
+        const v = VOCAB[l];
+        if (v && (S.vhit || v.aid === a.id)) decos.push({ s: m.index, e: m.index + m[0].length, k: "v", w: l });
       }
     }
     const mine = (HL[a.id] || []).filter((h) => h.p === i);
-    mine.forEach((h) => decos.push({ s: h.s, e: h.e, k: "h", c: h.c || "y", note: h.note }));
+    mine.forEach((h) => decos.push({ s: h.s, e: h.e, k: "h", c: h.c || "y", t: h.t || "", note: h.note }));
 
     if (!decos.length) { el.textContent = text; return; }
     const pts = new Set([0, text.length]);
@@ -935,8 +949,10 @@ ${cfg.hint}
       const cover = decos.filter((d) => d.s <= s && d.e >= e);
       const h = cover.find((d) => d.k === "h");
       const v = cover.find((d) => d.k === "v");
-      if (h) html += `<span class="hl ${h.c}${h.note ? " hasnote" : ""}" data-s="${s}" data-e="${e}" data-p="${i}">${seg}</span>`;
-      else if (v) html += `<span class="vhit">${seg}</span>`;
+      if (h) {
+        const cls = h.t === "u" ? "u" : h.t === "s" ? "st" : h.c;
+        html += `<span class="hl ${cls}${h.note ? " hasnote" : ""}" data-s="${s}" data-e="${e}" data-p="${i}">${seg}</span>`;
+      } else if (v) html += `<span class="vhit" data-w="${esc(v.w)}" title="生词本：${esc(v.w)}">${seg}</span>`;
       else html += seg;
     }
     el.innerHTML = html;
@@ -952,36 +968,72 @@ ${cfg.hint}
     $("#vhitBtn").onclick = () => { S.vhit = !S.vhit; save("settings", S); viewReader(a.id); };
     $("#doneBtn").onclick = () => finishRead(a);
     $(".reader").addEventListener("click", (e) => {
+      // 正在划词时不要把标记弹窗顶出来
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim()) return;
+      const vb = e.target.closest(".vhit");
+      if (vb) { showWord(vb.dataset.w || vb.textContent, null, vb.getBoundingClientRect()); return; }
       const hl = e.target.closest(".hl");
       if (hl) openHlPop(hl, a);
     });
-    document.addEventListener("mouseup", onSelect);
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closePop(); closeSel(); } });
   }
+  /* 这两个监听挂在 document 上，只能挂一次；以前写在 bindReaderEvents 里，
+     每进一篇就多一份，选中与 Esc 会重复触发。 */
+  document.addEventListener("mouseup", onSelect);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closePop(); closeSel(); } });
 
   let selInfo = null;
-  function onSelect() {
+  function onSelect(e) {
+    // 点工具条和弹窗上的按钮，本身会把选区清掉，这时候不能当成「取消选中」
+    if (e && e.target && e.target.closest && e.target.closest("#selbar, #pop")) return;
+    if (!$("#art")) return;
     const sel = window.getSelection();
-    if (!sel || sel.isCollapsed) { setTimeout(() => { if (!selInfo) closeSel(); }, 120); return; }
-    const txt = sel.toString().trim();
-    if (txt.length < 1) { closeSel(); return; }
+    const txt = sel ? sel.toString().trim() : "";
+    // 选完又点了一下空白处：选区没了就立刻收起，别留在页面上挡字
+    if (!sel || sel.isCollapsed || !txt) { closeSel(); closePop(); return; }
     const node = sel.anchorNode;
     const p = node && (node.nodeType === 1 ? node : node.parentElement).closest("p[data-i]");
     if (!p) { closeSel(); return; }
     const range = sel.getRangeAt(0);
     if (!p.contains(range.startContainer) || !p.contains(range.endContainer)) { closeSel(); return; }
     const s = offIn(p, range.startContainer, range.startOffset);
-    const e = offIn(p, range.endContainer, range.endOffset);
-    selInfo = { p: +p.dataset.i, s: Math.min(s, e), e: Math.max(s, e), text: txt };
-    const r = range.getBoundingClientRect();
+    const e2 = offIn(p, range.endContainer, range.endOffset);
+    selInfo = { p: +p.dataset.i, s: Math.min(s, e2), e: Math.max(s, e2), text: txt };
+    placeSelBar(range.getBoundingClientRect());
+  }
+  function placeSelBar(r) {
     const bar = $("#selbar");
+    closePop();                       // 批注弹窗和工具条会压在一起，划词时先让弹窗让位
+    selInfo.rect = r;
     bar.classList.add("show");
-    const w = 210;
-    bar.style.left = Math.max(10, Math.min(innerWidth - w - 10, r.left + r.width / 2 - w / 2)) + "px";
-    bar.style.top = Math.max(10, r.top - 48) + "px";
-    bar.querySelectorAll("[data-c]").forEach((b) => (b.onclick = () => addHl(b.dataset.c)));
-    bar.querySelector('[data-a="word"]').onclick = () => { showWord(selInfo.text, selInfo, r); closeSel(); };
+    const bw = bar.offsetWidth || 260, bh = bar.offsetHeight || 40;
+    bar.style.left = Math.max(8, Math.min(innerWidth - bw - 8, r.left + r.width / 2 - bw / 2)) + "px";
+    let top = r.top - bh - 10;
+    if (top < 8) top = r.bottom + 10;                 // 贴着顶部就翻到下面
+    bar.style.top = Math.min(innerHeight - bh - 8, top) + "px";
+    bar.querySelectorAll("[data-c]").forEach((b) => (b.onclick = () => addHl("", b.dataset.c)));
+    bar.querySelectorAll("[data-t]").forEach((b) => (b.onclick = () => addHl(b.dataset.t, "")));
+    bar.querySelector('[data-a="word"]').onclick = () => {
+      const s = selInfo;
+      closeSel();
+      showWord(s.text, s, s.rect);
+    };
+    bar.querySelector('[data-a="vocab"]').onclick = addSelWord;
     bar.querySelector('[data-a="card"]').onclick = () => { addCard(selInfo.text, readArticle); closeSel(); toast("已存入论点卡"); };
+  }
+  /* 工具条上的「＋生词」：只收一个词，收了就把这篇里的这个词框出来 */
+  function addSelWord() {
+    const raw = selInfo.text.trim();
+    const w = raw.replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, "");
+    if (!w) return;
+    if (/\s/.test(w)) { toast("生词本按单个词收，选中一个词再加"); return; }
+    loadDict().then(() => {
+      const e = lookup(w);
+      if (!e) { toast("内置词典里没有这个词，可能是专有名词"); return; }
+      const ctx = selInfo ? sentenceAt(readArticle.body[selInfo.p], selInfo.s) : "";
+      addVocab(e, ctx, readArticle);
+      closeSel(); window.getSelection().removeAllRanges();
+    });
   }
   function offIn(root, node, off) {
     const r = document.createRange();
@@ -991,11 +1043,12 @@ ${cfg.hint}
   }
   function closeSel() { selInfo = null; const b = $("#selbar"); if (b) b.classList.remove("show"); }
 
-  function addHl(color) {
+  /* style 为空表示底色高亮，用 color 上色；"u" 下划线、"s" 删除线 */
+  function addHl(style, color) {
     if (!selInfo) return;
     const a = readArticle;
     const arr = HL[a.id] || (HL[a.id] = []);
-    arr.push({ p: selInfo.p, s: selInfo.s, e: selInfo.e, c: color, note: "", ts: now() });
+    arr.push({ p: selInfo.p, s: selInfo.s, e: selInfo.e, c: color || "y", t: style || "", note: "", ts: now() });
     save("hl", HL);
     renderPara(a, selInfo.p);
     closeSel(); window.getSelection().removeAllRanges();
@@ -1064,10 +1117,24 @@ ${cfg.hint}
     const pop = $("#pop");
     pop.classList.add("show");
     const txt = a.body[p].slice(s, e);
-    pop.innerHTML = `<div class="tr"><span class="hl ${h.c}">${esc(txt)}</span></div>
+    const cls = h.t === "u" ? "u" : h.t === "s" ? "st" : (h.c || "y");
+    pop.innerHTML = `<div class="tr"><span class="hl ${cls}">${esc(txt)}</span></div>
+      <div class="hlstyle">
+        <button data-ht="" class="${!h.t ? "on" : ""}">底色</button>
+        <button data-ht="u" class="${h.t === "u" ? "on" : ""}">下划线</button>
+        <button data-ht="s" class="${h.t === "s" ? "on" : ""}">删除线</button>
+      </div>
       <input id="noteIn" placeholder="写点批注…" value="${esc(h.note || "")}" style="width:100%;margin-bottom:10px">
       <div class="acts"><button id="hSave" class="primary">保存</button><button id="hDel">删除标记</button><button id="hClose">关闭</button></div>`;
     placePop(pop, el.getBoundingClientRect());
+    $$("[data-ht]", pop).forEach((b) => (b.onclick = () => {
+      h.t = b.dataset.ht;
+      if (!h.t && !h.c) h.c = "y";
+      save("hl", HL); renderPara(a, p);
+      const again = $(`#art p[data-i="${p}"] .hl[data-s="${s}"][data-e="${e}"]`);
+      closePop();
+      if (again) openHlPop(again, a);
+    }));
     $("#hSave").onclick = () => { h.note = $("#noteIn").value.trim(); save("hl", HL); renderPara(a, p); closePop(); };
     $("#hDel").onclick = () => { HL[a.id] = (HL[a.id] || []).filter((x) => x !== h); save("hl", HL); renderPara(a, p); closePop(); };
     $("#hClose").onclick = closePop;
@@ -1088,10 +1155,8 @@ ${cfg.hint}
     LOG[d] = LOG[d] || { words: 0, ms: 0, arts: 0, new: 0 };
     LOG[d].new = (LOG[d].new || 0) + 1;
     push("log", LOG);
-    if (readArticle) {
-      const i = readArticle.body.findIndex((p) => p.includes(ctx.slice(0, 30)));
-      if (i >= 0) renderPara(readArticle, i);
-    }
+    // 收完立刻把这篇里所有同形词都框出来，不用等重新进页面
+    if (readArticle && $("#art")) readArticle.body.forEach((_, i) => renderPara(readArticle, i));
   }
 
   function viewVocab() {
@@ -1124,7 +1189,7 @@ ${cfg.hint}
           <td class="tr2">${esc(v.trans)}</td>
           <td class="ctx" title="${esc(v.ctx)}">${esc(v.ctx || "")}</td>
           <td><button class="ghost" data-del="${esc(v.w)}" title="删除">✕</button></td>
-        </tr>`).join("")}</tbody></table>` : `<div class="empty">还没有生词。阅读时选中单词，点「＋ 生词本」。</div>`}
+        </tr>`).join("")}</tbody></table>` : `<div class="empty">还没有生词。阅读时选中单词，点工具条上的「＋生词」。</div>`}
     </div>`;
     bindChrome();
     $$("[data-t]").forEach((b) => (b.onclick = () => { sessionStorage.setItem("vtag", b.dataset.t); viewVocab(); }));
@@ -1179,7 +1244,7 @@ ${cfg.hint}
     document.body.innerHTML = `${navBar("/cards")}
     <div class="wrap page">
       <h1>论点卡</h1>
-      <p class="sub">阅读时选中句子，点 ★ 存进来。写作文时按话题翻，比空想例子快。</p>
+      <p class="sub">阅读时选中句子，点工具条上的「★论点」存进来。写作文时按话题翻，比空想例子快。</p>
       <div class="row">
         <input id="q" placeholder="搜句子 / 出处" style="flex:1;min-width:200px">
         <input id="qt" placeholder="话题标签，如 城市化" style="width:150px">
@@ -1196,7 +1261,7 @@ ${cfg.hint}
           </div>
         </div>
         <div class="side"><button class="ghost" data-del="${c.id}">✕</button></div>
-      </div>`).join("")}</div>` : `<div class="empty">还没有论点卡。读到好句子，选中后点 ★。</div>`}
+      </div>`).join("")}</div>` : `<div class="empty">还没有论点卡。读到好句子，选中后点工具条上的「★论点」。</div>`}
     </div>`;
     bindChrome();
     $$("[data-del]").forEach((b) => (b.onclick = () => { CARDS = CARDS.filter((c) => String(c.id) !== b.dataset.del); save("cards", CARDS); viewCards(); }));
@@ -1284,7 +1349,7 @@ ${cfg.hint}
           <button data-v="1" class="${S.vhit ? "on" : ""}">开</button>
           <button data-v="0" class="${!S.vhit ? "on" : ""}">关</button>
         </div>
-        <div class="hint">打开后，文章里凡是生词本中的词会自动标底色。</div>
+        <div class="hint">打开后，文章里凡是生词本中的词都会被框出来。关掉时，当前这篇里刚收的词仍会框。</div>
       </div>
       <div class="field">
         <label>数据</label>
