@@ -193,6 +193,8 @@ def emit_quizzes(quizzes):
 
 _LAST = {}
 _DEAD = set()          # 额度用尽的通道，本轮不再尝试（402 重试没有意义）
+_LAST_OK = None        # 最近一次成功的是哪个通道，用来写运行日志
+_USED = {}             # 本轮各通道成功次数
 
 
 def chat(messages, temperature=0.35, retries=2):
@@ -216,6 +218,9 @@ def chat(messages, temperature=0.35, retries=2):
                     j = json.loads(r.read().decode())
                 txt = (j.get("choices") or [{}])[0].get("message", {}).get("content") or ""
                 if txt.strip():
+                    global _LAST_OK
+                    _LAST_OK = p["name"]
+                    _USED[p["name"]] = _USED.get(p["name"], 0) + 1
                     return txt
                 last = f"{p['name']} 空回复"
             except urllib.error.HTTPError as e:
@@ -365,6 +370,26 @@ def build(article, have=None):
     return {"a": article["id"], "t": article["title"], "sets": sets}
 
 
+def save_run_log(todo, made, total):
+    """每轮留一份运行痕迹，直接跟着 data/q 提交上去。
+    Actions 的日志只能在网页上看，出问题时手上没凭据；有了这个文件，
+    「这轮到底是谁在干活、哪家挂了」git 里就能查。不含任何 key。"""
+    try:
+        os.makedirs(QUIZ_DIR, exist_ok=True)
+        log = {
+            "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "channels": [c["name"] for c in providers()],
+            "verify": need_verify(),
+            "todo": todo, "made": made, "total": total,
+            "used": dict(sorted(_USED.items(), key=lambda kv: -kv[1])),
+            "dead": sorted(_DEAD),
+        }
+        with open(os.path.join(QUIZ_DIR, "_last_run.json"), "w", encoding="utf-8") as f:
+            json.dump(log, f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        print(f"    （运行日志没写成：{e}）", flush=True)
+
+
 def main():
     chans = providers()
     if not chans:
@@ -403,6 +428,7 @@ def main():
         time.sleep(1)
 
     i_kb, q_kb = emit_quizzes(quizzes)
+    save_run_log(len(todo), made, len(quizzes))
     print(f"\ngenerated {made} | total {len(quizzes)} | index {round(i_kb/1024)}KB | shards {round(q_kb/1024)}KB")
     return 0
 
