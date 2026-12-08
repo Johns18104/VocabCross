@@ -133,6 +133,28 @@ def is_political(title, text):
     return len(POLITICS.findall(text)) / n > POLITICS_DENSITY
 
 
+# 敏感题材：不做开关，一律不入库。宁可少几篇，也不要阅读时被这些话题打断。
+SENSITIVE = re.compile(
+    r"\b(lgbt\w*|gay|lesbian|transgender|queer|intersex|same-sex|"
+    r"abortion\w*|"
+    r"mass shooting|school shooting|gun control|gun laws?|"
+    r"racis\w+|racial slur|white suprem\w+|apartheid|ethnic cleansing|genocide|"
+    r"rape|raped|rapist|sexual assault|sexual abuse|child abuse|"
+    r"jihad\w*|islamist\w*|sectarian|blasphemy|sharia)\b",
+    re.I)
+SENSITIVE_HITS = 2          # 正文里命中 2 次以上即判定为敏感题材
+
+
+def is_sensitive(title, text):
+    if SENSITIVE.search(title):
+        return True
+    return len(SENSITIVE.findall(text)) >= SENSITIVE_HITS
+
+
+def is_blocked(title, text):
+    return is_political(title, text) or is_sensitive(title, text)
+
+
 # 正文里混进来的版块残留
 BOILER = re.compile(
     r"^(read more|related|also read|sign up|subscribe|share this|follow us|"
@@ -366,7 +388,7 @@ def build(src, url, title, date, feed_author, body, lex):
     count = wc(text)
     if count < 250:
         return None
-    if is_political(title, text):
+    if is_blocked(title, text):
         print(f"    skip political: {title[:50]}", flush=True)
         return None
     fkgl, fre = readability(text)
@@ -520,7 +542,7 @@ def main():
     # 老库也过一遍政治过滤和作者清洗，保证规则一改全库自洽
     kept, dropped = [], 0
     for a in old["articles"]:
-        if is_political(a["title"], " ".join(a.get("body", []))):
+        if is_blocked(a["title"], " ".join(a.get("body", []))):
             dropped += 1
             continue
         a["authors"] = [clean_author(x) for x in a.get("authors", []) if x][:3]
