@@ -100,13 +100,6 @@
     return new TextDecoder("utf-8").decode(bytes);
   }
 
-  function useIndex(d) {
-    if (!d || !d.articles || !d.articles.length) return false;
-    DB = d;
-    route();
-    return true;
-  }
-
   /* 带超时的取文本：链路卡住时不能一直等，得让另一条顶上来 */
   function timed(url, ms, opt) {
     const ctl = new AbortController();
@@ -148,10 +141,39 @@
     return null;
   }
 
+  /* 索引只有一个文件、路径固定，CDN 却可能还停在上一次的内容——而分片路径就写在
+     索引里，拿到旧索引就会去请求已经不存在的旧分片（404）。所以索引不能「谁先到用谁」：
+     先让 CDN 那份把页面画出来，再等 API 那份（权威）校准。分片走版本目录，
+     内容不会变，谁先到都无所谓。 */
+  const shardPaths = (d) => (d && d.shards ? d.shards.map((s) => s.file).join("|") : "");
+
+  function applyIndex(d) {
+    if (!d || !d.articles || !d.articles.length) return false;
+    const before = shardPaths(DB);
+    DB = d;
+    if (before && before !== shardPaths(d)) {
+      Object.keys(shardMem).forEach((k) => delete shardMem[k]);
+      d.articles.forEach((a) => { a._tried = false; a._apiTried = false; });
+      dropShardCaches();
+    }
+    return true;
+  }
+
   async function loadIndex() {
-    try { useIndex(JSON.parse(localStorage.getItem(DB_CACHE) || "null")); } catch (e) {}
-    const d = await getJSON("data/index.json", DB_CACHE);
-    if (d) useIndex(d);
+    try { applyIndex(JSON.parse(localStorage.getItem(DB_CACHE) || "null")); } catch (e) {}
+
+    const paint = timed(MIRROR[0] + "data/index.json", 9000).then(asJSON).catch(() => null);
+    const auth = viaApi("data/index.json", 20000).catch(() => null);
+
+    const first = await paint;
+    if (first && applyIndex(first)) route();
+
+    const good = await auth;
+    if (good && shardPaths(good)) {
+      const changed = first ? shardPaths(good) !== shardPaths(first) : false;
+      if (applyIndex(good) && changed) route();   // 分片路径变了才重画，否则不打扰阅读
+      try { localStorage.setItem(DB_CACHE, JSON.stringify(good)); } catch (e) {}
+    }
   }
 
   /* 正文按分片懒加载：打开某篇时才拉它所在的那一片，读完缓存在内存 + localStorage */
@@ -213,6 +235,7 @@
       return;
     }
     if (page === "read" && id) return viewReader(id);
+    if (page === "all") return viewAll();
     if (page === "saved") return viewSaved();
     if (page === "vocab") return viewVocab();
     if (page === "cards") return viewCards();
@@ -223,7 +246,7 @@
   window.addEventListener("hashchange", route);
 
   function navBar(active) {
-    const items = [["/", "今日"], ["/saved", "收藏"], ["/vocab", "生词本"], ["/cards", "论点卡"], ["/stats", "周报"], ["/settings", "设置"]];
+    const items = [["/", "今日"], ["/all", "全部"], ["/saved", "收藏"], ["/vocab", "生词"], ["/cards", "论点"], ["/stats", "周报"], ["/settings", "设置"]];
     return `<header class="top"><div class="wrap">
       <div class="logo">观词<span>·</span>渡</div>
       <nav>${items.map(([u, t]) => `<a href="#${u}" class="${active === u ? "on" : ""}">${t}</a>`).join("")}</nav>
@@ -264,6 +287,15 @@
     if (rate < 3 && i < 2) i += 1;
     return order[i];
   }
+  /* 「换一组」：平时那点随机只够微调，点了按钮就把扰动放大，
+     让第 8 名附近也能翻上来——不然同一档难度永远推同几篇。 */
+  let pickSalt = 0;
+  function saltOf(id) {
+    let h = pickSalt | 0;
+    for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) | 0;
+    return Math.abs(h % 60) - 30;
+  }
+
   function pickSet() {
     const target = S.minutes * 112;
     const lvl = effectiveLevel();
@@ -271,7 +303,8 @@
       .filter((a) => (S.weights[a.topic] || 0) > 0)
       .map((a) => ({
         a,
-        s: (S.weights[a.topic] || 0) * 1.6 + lvlScore(a.cefr, lvl) + (READ.includes(a.id) ? -26 : 0) + Math.random() * 7,
+        s: (S.weights[a.topic] || 0) * 1.6 + lvlScore(a.cefr, lvl) + (READ.includes(a.id) ? -26 : 0)
+           + (pickSalt ? saltOf(a.id) : Math.random() * 7),
       }))
       .sort((x, y) => y.s - x.s);
     const cands = pool.slice(0, 8).map((x) => x.a);
@@ -340,6 +373,7 @@
           ${[5, 10, 15, 20, 30].map((m) => `<button data-v="${m}" class="${S.minutes === m ? "on" : ""}">${m} 分</button>`).join("")}
         </div>
         <span class="tagline">当前难度 ${lvl}${lvl !== S.level ? "（自适应）" : ""} · 共 ${total} 词</span>
+        <button class="pill" id="shuffleBtn">换一组</button>
       </div>
       <div class="list">
         ${list.map((a, i) => `
@@ -387,6 +421,78 @@
     $$("#segPurpose button").forEach((b) => (b.onclick = () => { S.purpose = b.dataset.v; S.weights = { ...PRESET[b.dataset.v] }; save("settings", S); viewHome(); }));
     $$("#segLevel button").forEach((b) => (b.onclick = () => { S.level = b.dataset.v; save("settings", S); viewHome(); }));
     $$("#segMin button").forEach((b) => (b.onclick = () => { S.minutes = +b.dataset.v; save("settings", S); viewHome(); }));
+    const shuf = $("#shuffleBtn");
+    if (shuf) shuf.onclick = () => { pickSalt = (pickSalt + 977) | 0; viewHome(); };
+  }
+
+  /* ---------------- 全部文章 ----------------
+     首页一次只配一组（三篇以内），库里一百多篇平时露不出来。
+     这里补一个能翻的地方：筛题材/难度、按长短或难易排、搜标题、只看未读。
+     纯前端过滤，不发请求——数据早就在 index.json 里了。 */
+  const ALLF = { topic: "", lvl: "", sort: "words", q: "", unread: false };
+  const SORTS = [["words", "最短优先"], ["words-d", "最长优先"],
+                 ["lvl", "由易到难"], ["lvl-d", "由难到易"]];
+
+  function viewAll() {
+    const topics = [...new Set(DB.articles.map((a) => a.topic))].filter(Boolean).sort();
+    let list = DB.articles.slice();
+    if (ALLF.topic) list = list.filter((a) => a.topic === ALLF.topic);
+    if (ALLF.lvl) list = list.filter((a) => a.cefr === ALLF.lvl);
+    if (ALLF.unread) list = list.filter((a) => !READ.includes(a.id));
+    const q = ALLF.q.trim().toLowerCase();
+    if (q) list = list.filter((a) => (a.title + " " + (a.topic || "") + " " + (a.source || "")).toLowerCase().includes(q));
+    const LV = { B1: 1, B2: 2, C1: 3 };
+    list.sort((x, y) => {
+      if (ALLF.sort === "words") return (x.words || 0) - (y.words || 0);
+      if (ALLF.sort === "words-d") return (y.words || 0) - (x.words || 0);
+      if (ALLF.sort === "lvl") return (LV[x.cefr] || 9) - (LV[y.cefr] || 9) || (x.words || 0) - (y.words || 0);
+      return (LV[y.cefr] || 0) - (LV[x.cefr] || 0) || (x.words || 0) - (y.words || 0);
+    });
+
+    const seg = (id, cur, opts) => `<div class="seg" id="${id}">${opts.map(([v, t]) =>
+      `<button data-v="${v}" class="${cur === v ? "on" : ""}">${t}</button>`).join("")}</div>`;
+
+    document.body.innerHTML = `${navBar("/all")}
+    <div class="wrap">
+      <div class="hero">
+        <h1>全部文章</h1>
+        <p>库里 ${DB.articles.length} 篇，都是开放授权源。按你手上有多少时间挑一篇就行。</p>
+      </div>
+      <div class="controls">
+        <input id="allq" placeholder="搜标题 / 来源" value="${esc(ALLF.q)}" style="min-width:180px">
+        ${seg("segLvl", ALLF.lvl, [["", "全部难度"], ["B1", "B1"], ["B2", "B2"], ["C1", "C1"]])}
+        <select id="allSort">${SORTS.map(([v, t]) => `<option value="${v}"${ALLF.sort === v ? " selected" : ""}>${t}</option>`).join("")}</select>
+        <button class="pill${ALLF.unread ? " on" : ""}" id="allUnread">只看未读</button>
+        <span class="tagline">筛出 ${list.length} 篇</span>
+      </div>
+      <div class="controls" style="margin-top:-6px">
+        ${seg("segTopic", ALLF.topic, [["", "全部题材"], ...topics.map((t) => [t, t])])}
+      </div>
+      ${list.length ? `<div class="list">
+        ${list.map((a) => `<div class="acard">
+          <div class="body">
+            <h3><a href="#/read/${a.id}">${esc(a.title)}</a></h3>
+            <div class="meta">
+              <span class="chip lvl">${esc(a.cefr || "")}</span>
+              <span class="chip">${esc(a.topic || "")}</span>
+              <span>${a.words || 0} 词 · 约 ${Math.max(2, Math.round((a.words || 0) / 112))} 分钟</span>
+              <span>${esc(a.source || "")}</span>
+              ${READ.includes(a.id) ? '<span class="chip">已读</span>' : ""}
+              ${POS[a.id] ? '<span class="chip">读到一半</span>' : ""}
+              ${isSaved(a.id) ? '<span class="chip">已收藏</span>' : ""}
+            </div>
+          </div>
+          <div class="side"><a href="#/read/${a.id}"><button class="${POS[a.id] ? "ghost" : "primary"}">${POS[a.id] ? "接着读" : "开始读"}</button></a></div>
+        </div>`).join("")}
+      </div>` : `<div class="empty">这个组合下没有文章，放宽一点试试。</div>`}
+    </div>`;
+    bindChrome();
+    const qEl = $("#allq");
+    qEl.oninput = () => { ALLF.q = qEl.value; clearTimeout(qEl._t); qEl._t = setTimeout(() => { viewAll(); const n = $("#allq"); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }, 260); };
+    $("#allSort").onchange = (e) => { ALLF.sort = e.target.value; viewAll(); };
+    $("#allUnread").onclick = () => { ALLF.unread = !ALLF.unread; viewAll(); };
+    $$("#segLvl button").forEach((b) => (b.onclick = () => { ALLF.lvl = b.dataset.v; viewAll(); }));
+    $$("#segTopic button").forEach((b) => (b.onclick = () => { ALLF.topic = b.dataset.v; viewAll(); }));
   }
 
   /* ---------------- 阅读器 ---------------- */
@@ -472,8 +578,8 @@
   /* 正文没到之前，先把「这篇文章是什么」摆出来：标题、难度、来源都是索引里现成的，
      只有段落要等分片。以前这里是一行「正在载入正文…」的白屏，等十几秒很煎熬。 */
   function readerSkeleton(a) {
-    const rows = [92, 100, 78, 96, 100, 88, 64].map((w, i) =>
-      `<div class="sk" style="width:${w}%${i === 6 ? ";margin-bottom:0" : ""}"></div>`).join("");
+    const para = (ws) => `<p>${ws.map((w) => `<span class="sk" style="width:${w}%"></span>`).join("")}</p>`;
+    const body = [para([100, 97, 62]), para([100, 99, 88, 44]), para([100, 93, 70])].join("");
     return `${navBar("")}
     <div class="reader">
       <div class="rhead">
@@ -485,7 +591,7 @@
           <span>${esc((a.authors || []).join(", ") || a.source || "")}</span>
         </div>
       </div>
-      <div class="skeleton">${rows}</div>
+      <div class="skeleton">${body}</div>
       <div class="sk-note">正在取正文…</div>
     </div>`;
   }
