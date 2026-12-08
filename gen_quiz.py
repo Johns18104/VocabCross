@@ -201,6 +201,9 @@ def emit_quizzes(quizzes):
 
 _LAST = {}
 _DEAD = set()          # 额度用尽的通道，本轮不再尝试（402 重试没有意义）
+# 最近一次失败是「额度/限速耗尽」还是「题目本身不合格」：
+# 前者不该记在文章头上（否则跑得快的时候，一篇好文章连撞三次额度就被永久拉黑了）。
+_QUOTA_OUT = [False]
 _LAST_OK = None        # 最近一次成功的是哪个通道，用来写运行日志
 _USED = {}             # 本轮各通道成功次数
 
@@ -208,9 +211,11 @@ _USED = {}             # 本轮各通道成功次数
 def chat(messages, temperature=0.35, retries=2):
     """依次尝试可用通道；任一通道拿到内容就返回。全部失败返回 None（上层当次跳过）。"""
     last = None
+    all_quota = True       # 试过的通道是否都只是「额度/限速」问题，没有一条是真给了坏内容
     for p in providers():
         if p["name"] in _DEAD:
             continue
+        pq = True          # 这一条通道自己的归因
         body = {"model": p["model"], "messages": messages, "temperature": temperature}
         if p["json_mode"]:
             body["response_format"] = {"type": "json_object"}
@@ -228,9 +233,11 @@ def chat(messages, temperature=0.35, retries=2):
                 if txt.strip():
                     global _LAST_OK
                     _LAST_OK = p["name"]
+                    _QUOTA_OUT[0] = False
                     _USED[p["name"]] = _USED.get(p["name"], 0) + 1
                     return txt
                 last = f"{p['name']} 空回复"
+                pq = False          # 有额度但模型没给东西，属于质量问题
             except urllib.error.HTTPError as e:
                 last = f"{p['name']} HTTP {e.code}"
                 if e.code == 402:          # 匿名额度用完：等也没用，本轮放弃这条通道
@@ -241,10 +248,14 @@ def chat(messages, temperature=0.35, retries=2):
                     # 免费通道限速时给的是 10 秒左右，留足退避
                     time.sleep(max(p["gap"], 10) * (attempt + 1))
                     continue
+                pq = False
                 break
             except Exception as e:
                 last = f"{p['name']} {e!r}"
+                pq = False
                 time.sleep(3 * (attempt + 1))
+        all_quota = all_quota and pq
+    _QUOTA_OUT[0] = all_quota
     print(f"    LLM fail: {last}", flush=True)
     return None
 
@@ -430,6 +441,10 @@ def main():
             made += 1
             fails.pop(a["id"], None)
             emit_quizzes(quizzes)          # 每篇落盘一次，中途失败也不白干
+        elif _QUOTA_OUT[0]:
+            # 额度/限速耗尽：这条不是文章的错，本轮直接收工，别把好文章记进黑名单
+            print("    额度或限速耗尽，本轮提前收工（这次失败不计入黑名单）", flush=True)
+            break
         else:
             fails[a["id"]] = fails.get(a["id"], 0) + 1
             save_fails(fails)

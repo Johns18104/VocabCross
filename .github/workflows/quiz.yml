@@ -1,12 +1,14 @@
 name: quiz-gen
 
 # 出题单独跑，不和抓取绑在一起。
-# 免费通道（免密钥）的额度是按时间窗口滚动的，所以高频小批比一天一次大跑更能吃满：
-# 每 2 小时出几篇，一天下来能覆盖几十篇，而且额度耗尽会自动停，不会空转。
+# 现在还欠着上百篇文章的题，所以按「一小时一轮、一轮二十篇」扫尾；
+# 一篇约两分钟（生成一次 + 复核一次），一轮大约四十分钟，timeout 给到 60 分钟。
+# 扫完之后 todo 为空，每轮几十秒就退出，那时把 cron 改回 6 小时一次即可。
+# 额度用尽不会硬跑：脚本自己提前收工，并把「余额度失败」和「题目不合格」分开记。
 
 on:
   schedule:
-    - cron: "17 */2 * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
   push:
     paths:
@@ -23,7 +25,7 @@ concurrency:
 jobs:
   quiz:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -45,7 +47,8 @@ jobs:
           LLM_MODEL: ${{ vars.LLM_MODEL || 'glm-4-flash' }}
           FREE_LLM: "1"
           FREE_GAP: "12"
-          QUIZ_LIMIT: "8"
+          # 一篇只出一套题，所以一轮 20 篇 = 20 套 ≈ 40 次调用
+          QUIZ_LIMIT: "20"
         run: python gen_quiz.py
 
       - name: Commit if changed
