@@ -1,0 +1,793 @@
+/* 观词渡 VocabCross —— 本地优先的单页应用 */
+(() => {
+  "use strict";
+
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const today = () => new Date().toISOString().slice(0, 10);
+  const now = () => Date.now();
+
+  /* ---------------- 存储 ---------------- */
+  const KEY = "er.";
+  const load = (k, d) => {
+    try { const v = localStorage.getItem(KEY + k); return v ? JSON.parse(v) : d; } catch (e) { return d; }
+  };
+  const save = (k, v) => localStorage.setItem(KEY + k, JSON.stringify(v));
+
+  const PRESET = {
+    cet6: { 科技: 30, 科学: 20, 社会: 25, 经济: 15, 环境: 5, 健康: 5 },
+    ielts: { 科技: 15, 科学: 30, 社会: 20, 经济: 10, 环境: 15, 健康: 10 },
+  };
+
+  const defaultSettings = () => ({
+    purpose: "cet6", level: "B2", minutes: 10,
+    weights: { ...PRESET.cet6 },
+    fs: 19, lh: 1.95, theme: "auto", vhit: true, examOnly: false,
+  });
+
+  let S = Object.assign(defaultSettings(), load("settings", {}));
+  let DB = { articles: [], links: [] };
+  let VOCAB = load("vocab", {});        // lemma -> entry
+  let HL = load("hl", {});              // articleId -> [{p,s,e,c,note,ts}]
+  let CARDS = load("cards", []);
+  let LOG = load("log", {});            // date -> {words,ms,arts,new}
+  let READ = load("read", []);          // [articleId]
+  let seen = load("seen", {});          // 查词次数统计 {date:{n,words}}
+  let DICT = null, dictLoading = null;
+
+  const persistTimer = {};
+  const push = (k, v) => { clearTimeout(persistTimer[k]); persistTimer[k] = setTimeout(() => save(k, v), 180); };
+
+  /* ---------------- 词典 ---------------- */
+  function loadDict() {
+    if (DICT) return Promise.resolve(DICT);
+    if (dictLoading) return dictLoading;
+    dictLoading = fetch("data/dict.json").then((r) => r.json()).then((d) => { DICT = d; return d; })
+      .catch(() => { DICT = {}; return DICT; });
+    return dictLoading;
+  }
+  const SUF = [["ies", "y"], ["ves", "f"], ["iest", "y"], ["ier", "y"], ["es", ""], ["s", ""],
+               ["ied", "y"], ["ed", ""], ["ed", "e"], ["ing", ""], ["ing", "e"], ["ly", ""],
+               ["er", ""], ["er", "e"], ["est", ""], ["est", "e"]];
+  function lemma(w) {
+    if (!DICT) return w.toLowerCase();
+    const lw = w.toLowerCase();
+    if (DICT[lw]) return lw;
+    for (const [a, b] of SUF) {
+      if (lw.endsWith(a) && lw.length - a.length >= 3) {
+        let c = lw.slice(0, lw.length - a.length) + b;
+        if (DICT[c]) return c;
+        if (c.length > 3 && c[c.length - 1] === c[c.length - 2] && DICT[c.slice(0, -1)]) return c.slice(0, -1);
+      }
+    }
+    return lw;
+  }
+  function lookup(w) {
+    if (!DICT) return null;
+    const l = lemma(w);
+    const e = DICT[l];
+    if (!e) return null;
+    return { word: l, phon: e[0], trans: e[1], tags: e[2] ? e[2].split(" ").filter(Boolean) : [], frq: e[3] };
+  }
+  const tagLabel = { zk: "中考", gk: "高考", cet4: "四级", cet6: "六级", ky: "考研", ielts: "雅思", toefl: "托福", gre: "GRE" };
+
+  /* ---------------- 数据 ----------------
+     文章库由 GitHub Actions 每天抓取后提交到 Johns18104/VocabCross。
+     读取走 api.github.com（境内可达），不走 raw.githubusercontent.com（被墙）。
+     本地缓存先渲染，远端回来再刷新，断网也能读昨天缓存的。 */
+  const FEED_API = "https://api.github.com/repos/Johns18104/VocabCross/contents/data/articles.json?ref=main";
+  const DB_CACHE = "vc_db";
+
+  function b64utf8(b64) {
+    const bin = atob(String(b64).replace(/\s/g, ""));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8").decode(bytes);
+  }
+
+  function useDB(d) {
+    if (!d || !d.articles || !d.articles.length) return false;
+    DB = d;
+    route();
+    return true;
+  }
+
+  async function loadArticles() {
+    let cached = null;
+    try { cached = JSON.parse(localStorage.getItem(DB_CACHE) || "null"); } catch (e) {}
+    useDB(cached);
+
+    try {
+      const r = await fetch(FEED_API, { headers: { Accept: "application/vnd.github+json" }, cache: "no-store" });
+      if (r.ok) {
+        const j = await r.json();
+        const data = JSON.parse(b64utf8(j.content));
+        if (useDB(data)) {
+          try { localStorage.setItem(DB_CACHE, JSON.stringify(data)); } catch (e) {}
+          return;
+        }
+      }
+    } catch (e) {}
+
+    if (!DB.articles.length) {
+      try {
+        const r = await fetch("data/articles.json");
+        if (r.ok) useDB(await r.json());
+      } catch (e) {}
+    }
+  }
+  loadArticles();
+
+  /* ---------------- 路由 ---------------- */
+  function route() {
+    const h = location.hash.replace(/^#/, "") || "/";
+    const [, page, id] = h.split("/");
+    window.scrollTo(0, 0);
+    closePop(); closeSel();
+    if (!DB.articles.length) {
+      document.body.innerHTML = `<div class="wrap" style="padding-top:80px;color:var(--ink3);font-size:14px">正在载入文章库…</div>`;
+      return;
+    }
+    if (page === "read" && id) return viewReader(id);
+    if (page === "vocab") return viewVocab();
+    if (page === "cards") return viewCards();
+    if (page === "stats") return viewStats();
+    if (page === "settings") return viewSettings();
+    return viewHome();
+  }
+  window.addEventListener("hashchange", route);
+
+  function navBar(active) {
+    const items = [["/", "今日"], ["/vocab", "生词本"], ["/cards", "论点卡"], ["/stats", "周报"], ["/settings", "设置"]];
+    return `<header class="top"><div class="wrap">
+      <div class="logo">观词<span>·</span>渡</div>
+      <nav>${items.map(([u, t]) => `<a href="#${u}" class="${active === u ? "on" : ""}">${t}</a>`).join("")}</nav>
+      <button class="iconbtn" id="themeBtn" title="切换深色">${S.theme === "dark" ? "☀" : "☾"}</button>
+    </div></header>`;
+  }
+  function applyTheme() {
+    const dark = S.theme === "dark" || (S.theme === "auto" && matchMedia("(prefers-color-scheme: dark)").matches);
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+  }
+  function bindChrome() {
+    const b = $("#themeBtn");
+    if (b) b.onclick = () => {
+      const dark = document.documentElement.dataset.theme === "dark";
+      S.theme = dark ? "light" : "dark"; save("settings", S); applyTheme();
+      b.textContent = dark ? "☾" : "☀";
+    };
+  }
+
+  /* ---------------- 选文 ---------------- */
+  function lvlScore(a, want) {
+    if (a === want) return 34;
+    const order = ["B1", "B2", "C1"];
+    return Math.abs(order.indexOf(a) - order.indexOf(want)) === 1 ? 17 : 2;
+  }
+  function recentLookupRate() {
+    const days = Object.keys(seen).sort().slice(-6);
+    let n = 0, w = 0;
+    days.forEach((d) => { n += (seen[d].n || 0); w += (seen[d].words || 0); });
+    return w > 60 ? (n / w) * 100 : null;
+  }
+  function effectiveLevel() {
+    const rate = recentLookupRate();
+    if (rate == null) return S.level;
+    const order = ["B1", "B2", "C1"];
+    let i = order.indexOf(S.level);
+    if (rate > 8 && i > 0) i -= 1;
+    if (rate < 3 && i < 2) i += 1;
+    return order[i];
+  }
+  function pickSet() {
+    const target = S.minutes * 112;
+    const lvl = effectiveLevel();
+    const pool = DB.articles
+      .filter((a) => (S.weights[a.topic] || 0) > 0)
+      .map((a) => ({
+        a,
+        s: (S.weights[a.topic] || 0) * 1.6 + lvlScore(a.cefr, lvl) + (READ.includes(a.id) ? -26 : 0) + Math.random() * 7,
+      }))
+      .sort((x, y) => y.s - x.s);
+    const cands = pool.slice(0, 8).map((x) => x.a);
+    if (!cands.length && DB.articles.length) cands.push(DB.articles[0]);
+    let best = null;
+    const consider = (arr) => {
+      const words = arr.reduce((s, a) => s + a.words, 0);
+      const topics = new Set(arr.map((a) => a.topic)).size;
+      let cost = Math.abs(words - target) / 110 + (arr.length - 1) * 1.4 + (arr.length - topics) * 2.2;
+      if (!best || cost < best.cost) best = { list: arr, words, cost };
+    };
+    for (let i = 0; i < cands.length; i++) {
+      consider([cands[i]]);
+      for (let j = i + 1; j < cands.length; j++) {
+        consider([cands[i], cands[j]]);
+        for (let k = j + 1; k < cands.length; k++) consider([cands[i], cands[j], cands[k]]);
+      }
+    }
+    return { list: best.list, total: best.words, target, lvl };
+  }
+
+  /* ---------------- 首页 ---------------- */
+  function pickLinks(n) {
+    const by = {};
+    DB.links.forEach((l) => (by[l.source] = by[l.source] || []).push(l));
+    const out = [];
+    let guard = 0;
+    while (out.length < n && guard++ < 20) {
+      let added = false;
+      for (const k of Object.keys(by)) {
+        if (by[k].length) { out.push(by[k].shift()); added = true; }
+        if (out.length >= n) break;
+      }
+      if (!added) break;
+    }
+    return out;
+  }
+
+  function viewHome() {
+    const { list, total, lvl } = pickSet();
+    const mins = Math.max(3, Math.round(total / 112));
+    const links = pickLinks(3);
+    document.body.innerHTML = `${navBar("/")}
+    <div class="wrap">
+      <div class="hero">
+        <h1>今天读点什么</h1>
+        <p>按你选的口径配好了一组，读完大约 ${mins} 分钟。文章全部来自开放授权源，正文原样不改。</p>
+      </div>
+      <div class="controls">
+        <div class="seg" id="segPurpose">
+          <button data-v="cet6" class="${S.purpose === "cet6" ? "on" : ""}">六级</button>
+          <button data-v="ielts" class="${S.purpose === "ielts" ? "on" : ""}">雅思</button>
+        </div>
+        <div class="seg" id="segLevel">
+          ${["B1", "B2", "C1"].map((l) => `<button data-v="${l}" class="${S.level === l ? "on" : ""}">${l}</button>`).join("")}
+        </div>
+        <div class="seg" id="segMin">
+          ${[5, 10, 15, 20, 30].map((m) => `<button data-v="${m}" class="${S.minutes === m ? "on" : ""}">${m} 分</button>`).join("")}
+        </div>
+        <span class="tagline">当前难度 ${lvl}${lvl !== S.level ? "（自适应）" : ""} · 共 ${total} 词</span>
+      </div>
+      <div class="list">
+        ${list.map((a, i) => `
+          <div class="acard">
+            <div class="num">0${i + 1}</div>
+            <div class="body">
+              <h3><a href="#/read/${a.id}">${esc(a.title)}</a></h3>
+              <div class="meta">
+                <span class="chip lvl">${a.cefr}</span>
+                <span class="chip">${esc(a.topic)}</span>
+                <span>${a.words} 词 · 约 ${Math.max(2, Math.round(a.words / 112))} 分钟</span>
+                <span>${esc(a.source)}</span>
+                ${a.excerpt ? '<span class="chip">节选</span>' : ""}
+                ${READ.includes(a.id) ? '<span class="chip">已读</span>' : ""}
+              </div>
+            </div>
+            <div class="side"><a href="#/read/${a.id}"><button class="primary">开始读</button></a></div>
+          </div>`).join("")}
+      </div>
+      ${links.length ? `<div class="section-t">值得一读 · 站外</div>
+      <div class="list">
+        ${links.map((l) => `<div class="linkcard">
+          <h4>${esc(l.title)}</h4>
+          <p>${esc(l.summary || "")}</p>
+          <div class="meta"><span class="chip">${esc(l.source)}</span><a href="${esc(l.url)}" target="_blank" rel="noopener">去原文 ↗</a></div>
+        </div>`).join("")}
+      </div>` : ""}
+    </div>`;
+    bindChrome();
+    $$("#segPurpose button").forEach((b) => (b.onclick = () => { S.purpose = b.dataset.v; S.weights = { ...PRESET[b.dataset.v] }; save("settings", S); viewHome(); }));
+    $$("#segLevel button").forEach((b) => (b.onclick = () => { S.level = b.dataset.v; save("settings", S); viewHome(); }));
+    $$("#segMin button").forEach((b) => (b.onclick = () => { S.minutes = +b.dataset.v; save("settings", S); viewHome(); }));
+  }
+
+  /* ---------------- 阅读器 ---------------- */
+  let readStart = 0, lookedUp = 0, readArticle = null;
+
+  function viewReader(id) {
+    const a = DB.articles.find((x) => x.id === id);
+    if (!a) { location.hash = "/"; return; }
+    readArticle = a; readStart = now(); lookedUp = 0;
+    const hls = HL[id] || [];
+    document.body.innerHTML = `${navBar("")}
+    <div class="reader">
+      <div class="rhead">
+        <h1>${esc(a.title)}</h1>
+        <div class="meta">
+          <span class="chip lvl">${a.cefr}</span>
+          <span class="chip">${esc(a.topic)}</span>
+          <span>${a.words} 词</span>
+          <span>${esc((a.authors || []).join(", ") || a.source)}</span>
+          <span>${esc(a.published || "")}</span>
+        </div>
+        <div class="rtools">
+          <button class="ghost" id="fsDown">A−</button>
+          <button class="ghost" id="fsUp">A+</button>
+          <button class="ghost" id="lhBtn">行距</button>
+          <button class="ghost" id="vhitBtn">生词重逢 ${S.vhit ? "开" : "关"}</button>
+          <button class="ghost" id="doneBtn">标记读完</button>
+          <a href="${esc(a.url)}" target="_blank" rel="noopener" style="margin-left:auto"><button class="ghost">原文 ↗</button></a>
+        </div>
+      </div>
+      <article id="art">${a.body.map((p, i) => `<p data-i="${i}"></p>`).join("")}</article>
+      <div class="lic">
+        By ${esc((a.authors || []).join(", ") || a.source)} · 原载 <a href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.source)}</a>
+        · 许可 ${esc(a.license)} · 正文未作改动${a.excerpt ? "（节选，全文见原文链接）" : ""}
+      </div>
+    </div>
+    <div class="selbar" id="selbar">
+      <button data-c="y"><span class="dot" style="background:var(--hl-y)"></span></button>
+      <button data-c="g"><span class="dot" style="background:var(--hl-g)"></span></button>
+      <button data-c="b"><span class="dot" style="background:var(--hl-b)"></span></button>
+      <button data-c="p"><span class="dot" style="background:var(--hl-p)"></span></button>
+      <div class="sep"></div>
+      <button data-a="word" title="查词">Aa</button>
+      <button data-a="card" title="存为论点卡">★</button>
+    </div>
+    <div class="pop" id="pop"></div>`;
+    bindChrome();
+    document.documentElement.style.setProperty("--fs", S.fs + "px");
+    document.documentElement.style.setProperty("--lh", S.lh);
+
+    a.body.forEach((p, i) => renderPara(a, i));
+    bindReaderEvents(a, hls);
+
+    loadDict().then(() => {
+      if (S.vhit) a.body.forEach((p, i) => renderPara(a, i));
+    });
+  }
+
+  function renderPara(a, i) {
+    const el = $(`#art p[data-i="${i}"]`);
+    if (!el) return;
+    const text = a.body[i];
+    const decos = [];
+    // 生词重逢
+    if (S.vhit && DICT && Object.keys(VOCAB).length) {
+      const re = /[A-Za-z][A-Za-z'-]*/g;
+      let m;
+      while ((m = re.exec(text))) {
+        const l = lemma(m[0]);
+        if (VOCAB[l]) decos.push({ s: m.index, e: m.index + m[0].length, k: "v" });
+      }
+    }
+    const mine = (HL[a.id] || []).filter((h) => h.p === i);
+    mine.forEach((h) => decos.push({ s: h.s, e: h.e, k: "h", c: h.c || "y", note: h.note }));
+
+    if (!decos.length) { el.textContent = text; return; }
+    const pts = new Set([0, text.length]);
+    decos.forEach((d) => { pts.add(Math.max(0, d.s)); pts.add(Math.min(text.length, d.e)); });
+    const arr = [...pts].sort((x, y) => x - y);
+    let html = "";
+    for (let k = 0; k < arr.length - 1; k++) {
+      const s = arr[k], e = arr[k + 1];
+      if (s === e) continue;
+      const seg = esc(text.slice(s, e));
+      const cover = decos.filter((d) => d.s <= s && d.e >= e);
+      const h = cover.find((d) => d.k === "h");
+      const v = cover.find((d) => d.k === "v");
+      if (h) html += `<span class="hl ${h.c}${h.note ? " hasnote" : ""}" data-s="${s}" data-e="${e}" data-p="${i}">${seg}</span>`;
+      else if (v) html += `<span class="vhit">${seg}</span>`;
+      else html += seg;
+    }
+    el.innerHTML = html;
+  }
+
+  function bindReaderEvents(a) {
+    $("#fsUp").onclick = () => { S.fs = Math.min(26, S.fs + 1); save("settings", S); document.documentElement.style.setProperty("--fs", S.fs + "px"); };
+    $("#fsDown").onclick = () => { S.fs = Math.max(15, S.fs - 1); save("settings", S); document.documentElement.style.setProperty("--fs", S.fs + "px"); };
+    $("#lhBtn").onclick = () => {
+      S.lh = S.lh >= 2.2 ? 1.6 : +(S.lh + 0.15).toFixed(2);
+      save("settings", S); document.documentElement.style.setProperty("--lh", S.lh);
+    };
+    $("#vhitBtn").onclick = () => { S.vhit = !S.vhit; save("settings", S); viewReader(a.id); };
+    $("#doneBtn").onclick = () => finishRead(a);
+    $(".reader").addEventListener("click", (e) => {
+      const hl = e.target.closest(".hl");
+      if (hl) openHlPop(hl, a);
+    });
+    document.addEventListener("mouseup", onSelect);
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closePop(); closeSel(); } });
+  }
+
+  let selInfo = null;
+  function onSelect() {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) { setTimeout(() => { if (!selInfo) closeSel(); }, 120); return; }
+    const txt = sel.toString().trim();
+    if (txt.length < 1) { closeSel(); return; }
+    const node = sel.anchorNode;
+    const p = node && (node.nodeType === 1 ? node : node.parentElement).closest("p[data-i]");
+    if (!p) { closeSel(); return; }
+    const range = sel.getRangeAt(0);
+    if (!p.contains(range.startContainer) || !p.contains(range.endContainer)) { closeSel(); return; }
+    const s = offIn(p, range.startContainer, range.startOffset);
+    const e = offIn(p, range.endContainer, range.endOffset);
+    selInfo = { p: +p.dataset.i, s: Math.min(s, e), e: Math.max(s, e), text: txt };
+    const r = range.getBoundingClientRect();
+    const bar = $("#selbar");
+    bar.classList.add("show");
+    const w = 210;
+    bar.style.left = Math.max(10, Math.min(innerWidth - w - 10, r.left + r.width / 2 - w / 2)) + "px";
+    bar.style.top = Math.max(10, r.top - 48) + "px";
+    bar.querySelectorAll("[data-c]").forEach((b) => (b.onclick = () => addHl(b.dataset.c)));
+    bar.querySelector('[data-a="word"]').onclick = () => { showWord(selInfo.text, selInfo, r); closeSel(); };
+    bar.querySelector('[data-a="card"]').onclick = () => { addCard(selInfo.text, readArticle); closeSel(); toast("已存入论点卡"); };
+  }
+  function offIn(root, node, off) {
+    const r = document.createRange();
+    r.selectNodeContents(root);
+    r.setEnd(node, off);
+    return r.toString().length;
+  }
+  function closeSel() { selInfo = null; const b = $("#selbar"); if (b) b.classList.remove("show"); }
+
+  function addHl(color) {
+    if (!selInfo) return;
+    const a = readArticle;
+    const arr = HL[a.id] || (HL[a.id] = []);
+    arr.push({ p: selInfo.p, s: selInfo.s, e: selInfo.e, c: color, note: "", ts: now() });
+    save("hl", HL);
+    renderPara(a, selInfo.p);
+    closeSel(); window.getSelection().removeAllRanges();
+  }
+
+  /* ---------------- 词典弹窗 ---------------- */
+  function showWord(raw, info, rect) {
+    const w = (raw || "").trim().replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, "");
+    if (!w) return;
+    const pop = $("#pop");
+    pop.classList.add("show");
+    pop.innerHTML = `<div class="w">${esc(w)}</div><div class="none">词典加载中…</div>`;
+    placePop(pop, rect);
+    loadDict().then(() => {
+      const e = lookup(w);
+      const ctx = info && readArticle ? sentenceAt(readArticle.body[info.p], info.s) : "";
+      if (!e) {
+        pop.innerHTML = `<div class="w">${esc(w)}</div>
+          <div class="none">内置词典里没有这个词（可能是专有名词或超纲词）。</div>
+          <div class="acts"><button id="pEudic">用欧路查</button><button id="pCopy">复制</button><button id="pClose">关闭</button></div>`;
+      } else {
+        const tags = e.tags.map((t) => tagLabel[t]).filter(Boolean).slice(0, 3);
+        const inBook = !!VOCAB[e.word];
+        pop.innerHTML = `<div class="w">${esc(e.word)}<span class="ph">${esc(e.phon || "")}</span></div>
+          ${tags.length ? `<div style="margin:6px 0 2px">${tags.map((t) => `<span class="chip lvl">${t}</span>`).join(" ")}</div>` : ""}
+          <div class="tr">${esc(e.trans)}</div>
+          ${ctx ? `<div class="ctx">${esc(ctx)}</div>` : ""}
+          <div class="acts">
+            <button id="pAdd" class="${inBook ? "" : "primary"}">${inBook ? "已在生词本" : "＋ 生词本"}</button>
+            <button id="pEudic">欧路</button>
+            <button id="pCopy">复制</button>
+            <button id="pClose">关闭</button>
+          </div>`;
+        $("#pAdd").onclick = () => { addVocab(e, ctx, readArticle); closePop(); };
+      }
+      $("#pEudic").onclick = () => { location.href = "eudic://lp-dict/" + encodeURIComponent(w); };
+      $("#pCopy").onclick = () => { navigator.clipboard.writeText(w); toast("已复制"); };
+      $("#pClose").onclick = closePop;
+      lookedUp++;
+      const d = today();
+      seen[d] = seen[d] || { n: 0, words: 0 };
+      seen[d].n++; push("seen", seen);
+    });
+  }
+  function placePop(pop, rect) {
+    const w = 320, h = 240;
+    let x = rect.left + rect.width / 2 - w / 2;
+    let y = rect.bottom + 10;
+    x = Math.max(10, Math.min(innerWidth - w - 10, x));
+    if (y + h > innerHeight - 20) y = Math.max(10, rect.top - h - 10);
+    pop.style.left = x + "px"; pop.style.top = y + "px";
+  }
+  function closePop() { const p = $("#pop"); if (p) p.classList.remove("show"); }
+
+  function sentenceAt(text, idx) {
+    let s = idx, e = idx;
+    while (s > 0 && !/[.!?]/.test(text[s - 1])) s--;
+    while (e < text.length && !/[.!?]/.test(text[e])) e++;
+    return text.slice(s, Math.min(text.length, e + 1)).trim().slice(0, 220);
+  }
+
+  function openHlPop(el, a) {
+    const p = +el.dataset.p, s = +el.dataset.s, e = +el.dataset.e;
+    const h = (HL[a.id] || []).find((x) => x.p === p && x.s === s && x.e === e);
+    if (!h) return;
+    const pop = $("#pop");
+    pop.classList.add("show");
+    const txt = a.body[p].slice(s, e);
+    pop.innerHTML = `<div class="tr"><span class="hl ${h.c}">${esc(txt)}</span></div>
+      <input id="noteIn" placeholder="写点批注…" value="${esc(h.note || "")}" style="width:100%;margin-bottom:10px">
+      <div class="acts"><button id="hSave" class="primary">保存</button><button id="hDel">删除标记</button><button id="hClose">关闭</button></div>`;
+    placePop(pop, el.getBoundingClientRect());
+    $("#hSave").onclick = () => { h.note = $("#noteIn").value.trim(); save("hl", HL); renderPara(a, p); closePop(); };
+    $("#hDel").onclick = () => { HL[a.id] = (HL[a.id] || []).filter((x) => x !== h); save("hl", HL); renderPara(a, p); closePop(); };
+    $("#hClose").onclick = closePop;
+    setTimeout(() => $("#noteIn") && $("#noteIn").focus(), 50);
+  }
+
+  /* ---------------- 生词本 ---------------- */
+  function addVocab(e, ctx, a) {
+    VOCAB[e.word] = {
+      w: e.word, phon: e.phon || "", trans: e.trans, tags: e.tags,
+      ctx: ctx || "", aid: a ? a.id : "", title: a ? a.title : "",
+      src: a ? a.source : "", ts: now(),
+    };
+    save("vocab", VOCAB);
+    const n = Object.keys(VOCAB).length;
+    toast(`已加入生词本 · 共 ${n} 词`);
+    const d = today();
+    LOG[d] = LOG[d] || { words: 0, ms: 0, arts: 0, new: 0 };
+    LOG[d].new = (LOG[d].new || 0) + 1;
+    push("log", LOG);
+    if (readArticle) {
+      const i = readArticle.body.findIndex((p) => p.includes(ctx.slice(0, 30)));
+      if (i >= 0) renderPara(readArticle, i);
+    }
+  }
+
+  function viewVocab() {
+    const list = Object.values(VOCAB).sort((a, b) => b.ts - a.ts);
+    const tags = ["cet6", "ielts", "ky", "toefl"];
+    const cur = sessionStorage.getItem("vtag") || "";
+    const shown = cur ? list.filter((v) => v.tags.includes(cur)) : list;
+    document.body.innerHTML = `${navBar("/vocab")}
+    <div class="wrap page">
+      <h1>生词本</h1>
+      <p class="sub">共 ${list.length} 词 · 点词可回看原句，导出后可导入欧路或 Anki</p>
+      <div class="row">
+        <button class="${!cur ? "primary" : ""}" data-t="">全部</button>
+        ${tags.map((t) => `<button class="${cur === t ? "primary" : ""}" data-t="${t}">${tagLabel[t]} ${list.filter((v) => v.tags.includes(t)).length}</button>`).join("")}
+        <span style="flex:1"></span>
+        <select id="expSel">
+          <option value="xlsx">导出 Excel (CSV)</option>
+          <option value="eudic">导出欧路生词本 (.txt)</option>
+          <option value="anki">导出 Anki (.txt)</option>
+          <option value="md">导出 Markdown</option>
+        </select>
+        <button class="primary" id="expBtn">导出</button>
+      </div>
+      ${shown.length ? `<table class="tbl">
+        <thead><tr><th style="width:130px">词</th><th>释义</th><th style="width:34%">原句</th><th style="width:56px"></th></tr></thead>
+        <tbody>${shown.map((v) => `<tr>
+          <td><div class="w">${esc(v.w)}</div><div style="font-size:11.5px;color:var(--ink3)">${esc(v.phon || "")}</div>
+          ${v.tags.includes("cet6") ? '<span class="chip lvl" style="margin-top:4px">六级</span>' : v.tags.includes("ielts") ? '<span class="chip lvl" style="margin-top:4px">雅思</span>' : ""}</td>
+          <td class="tr2">${esc(v.trans)}</td>
+          <td class="ctx" title="${esc(v.ctx)}">${esc(v.ctx || "")}</td>
+          <td><button class="ghost" data-del="${esc(v.w)}" title="删除">✕</button></td>
+        </tr>`).join("")}</tbody></table>` : `<div class="empty">还没有生词。阅读时选中单词，点「＋ 生词本」。</div>`}
+    </div>`;
+    bindChrome();
+    $$("[data-t]").forEach((b) => (b.onclick = () => { sessionStorage.setItem("vtag", b.dataset.t); viewVocab(); }));
+    $$("[data-del]").forEach((b) => (b.onclick = () => {
+      delete VOCAB[b.dataset.del]; save("vocab", VOCAB); viewVocab();
+    }));
+    $("#expBtn").onclick = () => exportVocab($("#expSel").value, shown);
+  }
+
+  /* ---------------- 导出 ---------------- */
+  function dl(name, text, type) {
+    const blob = new Blob([text], { type: type || "text/plain;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  }
+  function exportVocab(kind, list) {
+    if (!list.length) return toast("没有可导出的词");
+    const d = today().replace(/-/g, "");
+    if (kind === "xlsx") {
+      const rows = [["单词", "音标", "释义", "考试标签", "原句", "出处", "收藏日期"]];
+      list.forEach((v) => rows.push([v.w, v.phon, v.trans, v.tags.map((t) => tagLabel[t] || t).join("/"),
+        v.ctx, v.title, new Date(v.ts).toISOString().slice(0, 10)]));
+      const csv = "\ufeff" + rows.map((r) => r.map((c) => `"${String(c == null ? "" : c).replace(/"/g, '""')}"`).join(",")).join("\r\n");
+      dl(`生词本_${d}.csv`, csv, "text/csv;charset=utf-8");
+    } else if (kind === "eudic") {
+      const txt = list.map((v) => `${v.w}\t${v.trans.replace(/\s+/g, " ")}`).join("\r\n");
+      dl(`欧路生词本_${d}.txt`, "\ufeff" + txt, "text/plain;charset=utf-8");
+      toast("手机欧路：生词本 → + → 从文件导入");
+    } else if (kind === "anki") {
+      const head = "#separator:tab\n#html:true\n#columns:Front\tBack\n";
+      const txt = head + list.map((v) => `${v.w}\t${esc(v.phon ? `[${v.phon}] ` : "")}${esc(v.trans)}<br><i>${esc(v.ctx || "")}</i>`).join("\n");
+      dl(`Anki导词_${d}.txt`, txt, "text/plain;charset=utf-8");
+      toast("Anki：文件 → 导入 → 选这个 txt");
+    } else {
+      const md = list.map((v) => `## ${v.w}\n\n- 音标：${v.phon || "-"}\n- 释义：${v.trans}\n- 标签：${v.tags.map((t) => "#" + (tagLabel[t] || t)).join(" ")}\n${v.ctx ? `- 原句：> ${v.ctx}\n` : ""}- 出处：${v.title || ""}\n`).join("\n");
+      dl(`生词本_${d}.md`, `---\ntags: [生词本]\ncreated: ${today()}\n---\n\n${md}`, "text/markdown;charset=utf-8");
+    }
+  }
+
+  /* ---------------- 论点卡 ---------------- */
+  function addCard(text, a) {
+    CARDS.unshift({ id: now(), quote: text.trim().slice(0, 400), aid: a ? a.id : "", title: a ? a.title : "", topic: a ? a.topic : "", tag: "", ts: now() });
+    save("cards", CARDS);
+  }
+  function viewCards() {
+    document.body.innerHTML = `${navBar("/cards")}
+    <div class="wrap page">
+      <h1>论点卡</h1>
+      <p class="sub">阅读时选中句子，点 ★ 存进来。写作文时按话题翻，比空想例子快。</p>
+      <div class="row">
+        <input id="q" placeholder="搜句子 / 出处" style="flex:1;min-width:200px">
+        <input id="qt" placeholder="话题标签，如 城市化" style="width:150px">
+        <button id="addManual">手动添加</button>
+      </div>
+      ${CARDS.length ? `<div class="list">${CARDS.map((c) => `<div class="acard">
+        <div class="body">
+          <h3 style="font-size:16.5px">“${esc(c.quote)}”</h3>
+          <div class="meta">
+            ${c.tag ? `<span class="chip lvl">${esc(c.tag)}</span>` : ""}
+            <span class="chip">${esc(c.topic || "未分类")}</span>
+            <span>${esc(c.title || "手动")}</span>
+            <a href="#/read/${c.aid}">回到原文</a>
+          </div>
+        </div>
+        <div class="side"><button class="ghost" data-del="${c.id}">✕</button></div>
+      </div>`).join("")}</div>` : `<div class="empty">还没有论点卡。读到好句子，选中后点 ★。</div>`}
+    </div>`;
+    bindChrome();
+    $$("[data-del]").forEach((b) => (b.onclick = () => { CARDS = CARDS.filter((c) => String(c.id) !== b.dataset.del); save("cards", CARDS); viewCards(); }));
+    $("#addManual").onclick = () => { const q = prompt("粘贴一句观点原文："); if (q) { addCard(q, null); viewCards(); } };
+  }
+
+  /* ---------------- 周报 ---------------- */
+  function viewStats() {
+    const days = [...Array(7)].map((_, i) => {
+      const d = new Date(); d.setDate(d.getDate() - (6 - i));
+      return d.toISOString().slice(0, 10);
+    });
+    const tot = days.reduce((acc, d) => {
+      const x = LOG[d] || {};
+      acc.words += x.words || 0; acc.ms += x.ms || 0; acc.arts += x.arts || 0; acc.new += x.new || 0;
+      return acc;
+    }, { words: 0, ms: 0, arts: 0, new: 0 });
+    const maxW = Math.max(1, ...days.map((d) => (LOG[d] || {}).words || 0));
+    const all = Object.keys(VOCAB).length;
+    const c6 = Object.values(VOCAB).filter((v) => v.tags.includes("cet6")).length;
+    const il = Object.values(VOCAB).filter((v) => v.tags.includes("ielts")).length;
+    document.body.innerHTML = `${navBar("/stats")}
+    <div class="wrap page">
+      <h1>最近七天</h1>
+      <p class="sub">只看自己有没有在推进，不做排行榜。</p>
+      <div class="stat">
+        <div class="box"><div class="n">${tot.arts}</div><div class="l">篇</div></div>
+        <div class="box"><div class="n">${tot.words.toLocaleString()}</div><div class="l">词</div></div>
+        <div class="box"><div class="n">${Math.round(tot.ms / 60000)}</div><div class="l">分钟</div></div>
+        <div class="box"><div class="n">${tot.new}</div><div class="l">新增生词</div></div>
+      </div>
+      <div class="bars">
+        ${days.map((d) => {
+          const w = (LOG[d] || {}).words || 0;
+          return `<div class="bar"><span class="t">${d.slice(5)}</span>
+            <span class="track"><span class="fill" style="width:${(w / maxW) * 100}%"></span></span>
+            <span style="width:52px;text-align:right;color:var(--ink3)">${w}</span></div>`;
+        }).join("")}
+      </div>
+      <div class="section-t">生词本构成</div>
+      <p class="sub">共 ${all} 词，其中六级词 ${c6}、雅思词 ${il}。按每天新收 8 个词算，墨墨 4900 的额度够用 ${Math.round(4900 / 8 / 30)} 个月——所以先别急着扩容。</p>
+    </div>`;
+    bindChrome();
+  }
+
+  /* ---------------- 设置 ---------------- */
+  function viewSettings() {
+    const topics = ["科技", "科学", "社会", "经济", "环境", "健康"];
+    const sum = Object.values(S.weights).reduce((a, b) => a + b, 0);
+    document.body.innerHTML = `${navBar("/settings")}
+    <div class="wrap page settings">
+      <h1>设置</h1>
+      <p class="sub">改动即时生效，存在这台机器上。</p>
+      <div class="field">
+        <label>用途</label>
+        <div class="seg" id="sPurpose">
+          <button data-v="cet6" class="${S.purpose === "cet6" ? "on" : ""}">六级</button>
+          <button data-v="ielts" class="${S.purpose === "ielts" ? "on" : ""}">雅思</button>
+        </div>
+        <div class="hint">切换用途会把下面的题材配比重置成对应预置。</div>
+      </div>
+      <div class="field">
+        <label>难度</label>
+        <div class="seg" id="sLevel">
+          ${["B1", "B2", "C1"].map((l) => `<button data-v="${l}" class="${S.level === l ? "on" : ""}">${l}</button>`).join("")}
+        </div>
+        <div class="hint">B1 生词率约 5%，B2 约 8–10%，C1 约 12% 以上。近一周查词率会自动微调推荐（大于 8% 降一档，小于 3% 升一档）。</div>
+      </div>
+      <div class="field">
+        <label>每天读多久</label>
+        <div class="seg" id="sMin">
+          ${[5, 10, 15, 20, 30].map((m) => `<button data-v="${m}" class="${S.minutes === m ? "on" : ""}">${m} 分钟</button>`).join("")}
+        </div>
+      </div>
+      <div class="field">
+        <label>题材配比 <span style="color:var(--ink3);font-weight:400">（合计 ${sum}%）</span></label>
+        ${topics.map((t) => `<div class="wrow"><span class="nm">${t}</span>
+          <input type="range" min="0" max="50" step="5" value="${S.weights[t] || 0}" data-topic="${t}">
+          <span class="val">${S.weights[t] || 0}%</span></div>`).join("")}
+        <div class="hint">六级偏社会议论，雅思偏学术说明。库里现在科学类最多，科技类偏少，权重差别太大会选不满。</div>
+      </div>
+      <div class="field">
+        <label>生词重逢</label>
+        <div class="seg" id="sVhit">
+          <button data-v="1" class="${S.vhit ? "on" : ""}">开</button>
+          <button data-v="0" class="${!S.vhit ? "on" : ""}">关</button>
+        </div>
+        <div class="hint">打开后，文章里凡是生词本中的词会自动标底色。</div>
+      </div>
+      <div class="field">
+        <label>数据</label>
+        <div class="row">
+          <button id="expAll">导出全部数据备份</button>
+          <button id="impAll">导入备份</button>
+          <input type="file" id="impFile" accept=".json" style="display:none">
+          <button class="ghost" id="resetBtn" style="color:#b4553f">清空本机数据</button>
+        </div>
+        <div class="hint">备份包含生词本、标记、论点卡和阅读记录。换电脑时导入即可。</div>
+      </div>
+    </div>`;
+    bindChrome();
+    $$("#sPurpose button").forEach((b) => (b.onclick = () => { S.purpose = b.dataset.v; S.weights = { ...PRESET[b.dataset.v] }; save("settings", S); viewSettings(); }));
+    $$("#sLevel button").forEach((b) => (b.onclick = () => { S.level = b.dataset.v; save("settings", S); viewSettings(); }));
+    $$("#sMin button").forEach((b) => (b.onclick = () => { S.minutes = +b.dataset.v; save("settings", S); viewSettings(); }));
+    $$("#sVhit button").forEach((b) => (b.onclick = () => { S.vhit = b.dataset.v === "1"; save("settings", S); viewSettings(); }));
+    $$('input[data-topic]').forEach((r) => {
+      r.oninput = () => {
+        S.weights[r.dataset.topic] = +r.value;
+        r.nextElementSibling.textContent = r.value + "%";
+        save("settings", S);
+        const tot = Object.values(S.weights).reduce((a, b) => a + b, 0);
+        const lab = $(".field label span");
+        if (lab) lab.textContent = `（合计 ${tot}%）`;
+      };
+    });
+    $("#expAll").onclick = () => dl(`观词渡备份_${today()}.json`,
+      JSON.stringify({ settings: S, vocab: VOCAB, hl: HL, cards: CARDS, log: LOG, read: READ }, null, 1), "application/json");
+    $("#impAll").onclick = () => $("#impFile").click();
+    $("#impFile").onchange = (e) => {
+      const f = e.target.files[0]; if (!f) return;
+      const fr = new FileReader();
+      fr.onload = () => {
+        try {
+          const d = JSON.parse(fr.result);
+          if (d.settings) { S = Object.assign(defaultSettings(), d.settings); save("settings", S); }
+          if (d.vocab) { VOCAB = d.vocab; save("vocab", VOCAB); }
+          if (d.hl) { HL = d.hl; save("hl", HL); }
+          if (d.cards) { CARDS = d.cards; save("cards", CARDS); }
+          if (d.log) { LOG = d.log; save("log", LOG); }
+          if (d.read) { READ = d.read; save("read", READ); }
+          toast("导入完成"); viewSettings();
+        } catch (err) { toast("文件解析失败"); }
+      };
+      fr.readAsText(f);
+    };
+    $("#resetBtn").onclick = () => {
+      if (!confirm("会清空本机的生词本、标记、论点卡和记录，确定？")) return;
+      Object.keys(localStorage).filter((k) => k.startsWith(KEY)).forEach((k) => localStorage.removeItem(k));
+      location.reload();
+    };
+  }
+
+  /* ---------------- 读完 ---------------- */
+  function finishRead(a) {
+    const ms = now() - readStart;
+    const d = today();
+    LOG[d] = LOG[d] || { words: 0, ms: 0, arts: 0, new: 0 };
+    LOG[d].words += a.words; LOG[d].ms += ms; LOG[d].arts += 1;
+    if (!READ.includes(a.id)) READ.push(a.id);
+    seen[d] = seen[d] || { n: 0, words: 0 };
+    seen[d].words += a.words;
+    save("log", LOG); save("read", READ);
+    toast(`记下了：${a.words} 词 · ${Math.max(1, Math.round(ms / 60000))} 分钟`);
+    setTimeout(() => (location.hash = "/"), 800);
+  }
+
+  /* ---------------- 杂项 ---------------- */
+  let toastT;
+  function toast(msg) {
+    let t = $(".toast");
+    if (!t) { t = document.createElement("div"); t.className = "toast"; document.body.appendChild(t); }
+    t.textContent = msg; t.classList.add("show");
+    clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("show"), 1900);
+  }
+
+  applyTheme();
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (S.theme === "auto") applyTheme(); });
+})();

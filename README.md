@@ -1,12 +1,21 @@
-# en-reader-feed
+# VocabCross 观词渡
 
-外刊阅读工具（en-reader）的稿件抓取仓库。每天自动从开放授权源抓取英文文章，产出 `data/articles.json`，供阅读应用读取。
+每天一篇外刊的精读工具。这个仓库包含抓取流水线、文章库和前端。
 
-**这个仓库只做抓取和难度标注，不做界面。** 界面在另一个项目里。
+```
+vocabcross/
+├── fetch.py              抓取与难度标注
+├── lexicon.json          ECDICT 提取的考试词表
+├── data/articles.json    产出（定时任务自动提交）
+├── web/                  前端，发布到 WorkBuddy 云的目录
+└── .github/workflows/   每天 07:00 自动抓取
+```
 
-## 为什么单独建一个仓库
+`tools/` 里是建库时用过的一次性脚本，留档备查，不参与日常流程。
 
-抓取源（The Conversation、VOA、Global Voices）在中国大陆网络下会被 DNS 污染和连接重置，本机和境内云服务器都抓不到。GitHub Actions 的节点在境外，可以稳定访问。所以抓取放这里，读完的结果再回传给应用。
+## 为什么抓取要放到 GitHub
+
+抓取源（The Conversation、VOA、Global Voices）在中国大陆网络下会被 DNS 污染和连接重置，本机和境内云服务器都抓不到。GitHub Actions 的节点在境外，可以稳定访问。所以抓取放这里：Actions 跑完把结果 commit 回仓库，应用再从 `api.github.com` 读（这个域名境内可达）。
 
 ## 稿源与授权
 
