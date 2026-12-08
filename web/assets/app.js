@@ -23,7 +23,7 @@
   const defaultSettings = () => ({
     purpose: "cet6", level: "B2", minutes: 10,
     weights: { ...PRESET.cet6 },
-    fs: 19, lh: 1.95, theme: "auto", vhit: true, examOnly: false,
+    fs: 19, lh: 1.95, theme: "auto", vhit: true, examOnly: false, rdw: "wide",
   });
 
   let S = Object.assign(defaultSettings(), load("settings", {}));
@@ -358,6 +358,20 @@
   function applyTheme() {
     const dark = S.theme === "dark" || (S.theme === "auto" && matchMedia("(prefers-color-scheme: dark)").matches);
     document.documentElement.dataset.theme = dark ? "dark" : "light";
+  }
+  /* 版心宽度：三档写在 html[data-rdw] 上，CSS 用 --rdw 变量接管，换页/刷新都不用重算 */
+  const RDW = { wide: "宽", full: "满宽", mid: "适中" };
+  function applyLayout() {
+    if (!RDW[S.rdw]) S.rdw = "wide";
+    document.documentElement.dataset.rdw = S.rdw;
+  }
+  function cycleLayout() {
+    const order = ["wide", "full", "mid"];
+    S.rdw = order[(order.indexOf(S.rdw) + 1) % order.length];
+    save("settings", S);
+    applyLayout();
+    toast(`版心：${RDW[S.rdw]}${S.rdw === "mid" ? "（约 72 字/行，最省眼）" : ""}`);
+    return RDW[S.rdw];
   }
   function bindChrome() {
     const b = $("#themeBtn");
@@ -754,6 +768,7 @@
           <button class="ghost" id="fsDown">A−</button>
           <button class="ghost" id="fsUp">A+</button>
           <button class="ghost" id="lhBtn">行距</button>
+          <button class="ghost" id="rdwBtn" title="版心宽度：宽 / 满宽 / 适中">版心·${RDW[S.rdw] || "宽"}</button>
           <button class="ghost" id="vhitBtn">生词重逢 ${S.vhit ? "开" : "关"}</button>
           <button class="ghost" id="saveBtn">${isSaved(a.id) ? "已收藏" : "收藏"}</button>
           <button class="ghost" id="doneBtn">标记读完</button>
@@ -1089,6 +1104,7 @@ ${cfg.hint}
       S.lh = S.lh >= 2.2 ? 1.6 : +(S.lh + 0.15).toFixed(2);
       save("settings", S); document.documentElement.style.setProperty("--lh", S.lh);
     };
+    $("#rdwBtn").onclick = (e) => { e.currentTarget.textContent = "版心·" + cycleLayout(); };
     $("#vhitBtn").onclick = () => { S.vhit = !S.vhit; save("settings", S); viewReader(a.id); };
     $("#doneBtn").onclick = () => finishRead(a);
     $(".reader").addEventListener("click", (e) => {
@@ -1476,6 +1492,13 @@ ${cfg.hint}
         <div class="hint">打开后，文章里凡是生词本中的词都会被框出来。关掉时，当前这篇里刚收的词仍会框。</div>
       </div>
       <div class="field">
+        <label>版心宽度</label>
+        <div class="seg" id="sRdw">
+          ${[["wide", "宽"], ["full", "满宽"], ["mid", "适中"]].map(([v, t]) => `<button data-v="${v}" class="${S.rdw === v ? "on" : ""}">${t}</button>`).join("")}
+        </div>
+        <div class="hint">宽：随窗口铺开（默认，大屏最多 1440px）。满宽：真正贴到浏览器两边。适中：约 720px，一行 70 来个词，长时间读最省眼。</div>
+      </div>
+      <div class="field">
         <label>数据</label>
         <div class="row">
           <button id="expAll">导出全部数据备份</button>
@@ -1491,6 +1514,7 @@ ${cfg.hint}
     $$("#sLevel button").forEach((b) => (b.onclick = () => { S.level = b.dataset.v; save("settings", S); viewSettings(); }));
     $$("#sMin button").forEach((b) => (b.onclick = () => { S.minutes = +b.dataset.v; save("settings", S); viewSettings(); }));
     $$("#sVhit button").forEach((b) => (b.onclick = () => { S.vhit = b.dataset.v === "1"; save("settings", S); viewSettings(); }));
+    $$("#sRdw button").forEach((b) => (b.onclick = () => { S.rdw = b.dataset.v; save("settings", S); applyLayout(); viewSettings(); }));
     $$('input[data-topic]').forEach((r) => {
       r.oninput = () => {
         S.weights[r.dataset.topic] = +r.value;
@@ -1553,5 +1577,6 @@ ${cfg.hint}
   }
 
   applyTheme();
+  applyLayout();
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (S.theme === "auto") applyTheme(); });
 })();

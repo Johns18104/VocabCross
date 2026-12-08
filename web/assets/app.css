@@ -5,6 +5,10 @@
   --hl-y:#ffe9a8; --hl-g:#c8ecd4; --hl-b:#cfe3f7; --hl-p:#f0d0e8;
   --vhit:#fff6d6; --vhit-bd:#e6cd8c; --radius:10px;
   --fs:19px; --lh:1.95;
+  /* 正文列宽：默认基本铺满窗口（只在超宽屏封顶，免得一行长到要扭头）
+     html[data-rdw] 可切「宽 / 满宽 / 适中」三档 */
+  --rdw:min(100%, 1680px);
+  --rdpad:clamp(18px,3vw,56px);
   --sans:-apple-system,BlinkMacSystemFont,"SF Pro SC","PingFang SC","Segoe UI",Inter,system-ui,sans-serif;
   --serif:"Iowan Old Style","New York",Charter,Georgia,"Times New Roman",serif;
 }
@@ -15,6 +19,10 @@ html[data-theme="dark"]{
   --hl-y:#5c4d1c; --hl-g:#25452f; --hl-b:#20364b; --hl-p:#452742;
   --vhit:#3a3116; --vhit-bd:#7d672b;
 }
+/* 大屏：列宽铺开了，字号跟着长一点，整体比例才不像「小字铺在大纸上」 */
+@media(min-width:1500px){:root{--fsc:1.08}}
+@media(min-width:1900px){:root{--fsc:1.18}}
+@media(min-width:2400px){:root{--fsc:1.3}}
 *{box-sizing:border-box}
 html,body{margin:0;padding:0}
 body{background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:15px;-webkit-font-smoothing:antialiased}
@@ -31,7 +39,8 @@ button.pill:hover{border-color:var(--accent);color:var(--ink)}
 button.pill.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
 input,select{font-family:inherit;font-size:13px;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:7px 10px;outline:none}
 input:focus,select:focus{border-color:var(--accent)}
-.wrap{max-width:980px;margin:0 auto;padding:0 22px}
+/* 顶部栏、列表页与阅读页共用同一条版心，切换「宽/满宽/适中」时边缘对齐 */
+.wrap{max-width:var(--rdw);margin:0 auto;padding:0 var(--rdpad)}
 
 /* top bar */
 header.top{position:sticky;top:0;z-index:40;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
@@ -69,6 +78,11 @@ nav a.on{color:var(--accent);background:var(--accent-soft);font-weight:500}
 
 /* cards */
 .list{display:flex;flex-direction:column;gap:12px;margin:18px 0 40px}
+/* 大屏上列表两列，别让一屏只看到两三张卡 */
+@media(min-width:1200px){
+  .list{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .acard{height:100%}
+}
 .acard{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:18px 20px;display:flex;gap:18px;align-items:flex-start;transition:.15s}
 .acard:hover{border-color:color-mix(in srgb,var(--accent) 45%,var(--line))}
 .acard .body{flex:1;min-width:0}
@@ -87,16 +101,19 @@ html[data-theme="dark"] .chip.warn{background:#3a2a1b;color:#d39a63}
 .empty{padding:60px 0;text-align:center;color:var(--ink3);font-size:14px}
 
 /* reader */
-.reader{max-width:720px;margin:0 auto;padding:34px 22px 120px}
+.reader{width:100%;max-width:var(--rdw);margin:0 auto;padding:34px var(--rdpad) 120px}
+/* 三档版心：适中（按阅读舒适度）/ 宽（默认，随窗口长）/ 满宽（真正贴边） */
+html[data-rdw="mid"]{--rdw:760px}
+html[data-rdw="full"]{--rdw:none;--rdpad:clamp(14px,1.6vw,32px)}
 .rhead{margin-bottom:26px;border-bottom:1px solid var(--line);padding-bottom:22px}
-.rhead h1{font-family:var(--serif);font-size:31px;line-height:1.32;margin:0 0 14px;font-weight:600;letter-spacing:-.4px}
+.rhead h1{font-family:var(--serif);font-size:clamp(27px,2.5vw,40px);line-height:1.32;margin:0 0 14px;font-weight:600;letter-spacing:-.4px}
 .rhead .meta{gap:10px}
 .rtools{display:flex;gap:6px;align-items:center;margin-top:16px;flex-wrap:wrap}
-article p{font-family:var(--serif);font-size:var(--fs);line-height:var(--lh);margin:0 0 1.15em;letter-spacing:.05px;color:var(--ink)}
+article p{font-family:var(--serif);font-size:calc(var(--fs) * var(--fsc,1));line-height:var(--lh);margin:0 0 1.15em;letter-spacing:.05px;color:var(--ink)}
 /* 正文分片还没下来时的占位：把版式先撑起来，读者不会觉得点空了 */
 .skeleton{padding-top:2px}
 /* 占位条按正文的字号与行距走，正文进来时不会整体跳动 */
-.skeleton p{font-size:var(--fs);line-height:var(--lh);margin:0 0 1.15em}
+.skeleton p{font-size:calc(var(--fs) * var(--fsc,1));line-height:var(--lh);margin:0 0 1.15em}
 .sk{display:block;height:.66em;border-radius:4px;margin:0 0 .42em;background:linear-gradient(90deg,var(--muted) 25%,color-mix(in srgb,var(--muted) 55%,var(--line)) 37%,var(--muted) 63%);background-size:400% 100%;animation:sk 1.4s ease-in-out infinite}
 .skeleton p .sk:last-child{margin-bottom:0}
 .sk-note{font-size:12.5px;color:var(--ink3);margin-top:18px}
@@ -194,6 +211,7 @@ article p:first-letter{}
   .logo{font-size:13.5px;margin-right:2px;letter-spacing:0}
   header.top .wrap{gap:2px}
   .reader{padding:22px 18px 100px}
+  #rdwBtn{display:none}   /* 手机上三档没差别，别占位 */
   .rhead h1{font-size:25px}
   .acard{padding:15px 16px;gap:12px}
   .acard .num{display:none}
