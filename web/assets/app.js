@@ -33,6 +33,9 @@
   let CARDS = load("cards", []);
   let LOG = load("log", {});            // date -> {words,ms,arts,new}
   let READ = load("read", []);          // [articleId]
+  let SAVED = load("saved", []);        // 收藏 / 稍后读 [{id,title,topic,cefr,words,ts}]
+  let POS = load("pos", {});            // 读到哪儿 {articleId:{p,y,ts}}
+  let scrollHandler = null;             // 阅读进度监听，切页时要摘掉
   let seen = load("seen", {});          // 查词次数统计 {date:{n,words}}
   let DICT = null, dictLoading = null;
 
@@ -155,6 +158,7 @@
   function route() {
     const h = location.hash.replace(/^#/, "") || "/";
     const [, page, id] = h.split("/");
+    if (scrollHandler) { window.removeEventListener("scroll", scrollHandler); scrollHandler = null; }
     window.scrollTo(0, 0);
     closePop(); closeSel();
     if (!DB.articles.length) {
@@ -162,6 +166,7 @@
       return;
     }
     if (page === "read" && id) return viewReader(id);
+    if (page === "saved") return viewSaved();
     if (page === "vocab") return viewVocab();
     if (page === "cards") return viewCards();
     if (page === "stats") return viewStats();
@@ -171,7 +176,7 @@
   window.addEventListener("hashchange", route);
 
   function navBar(active) {
-    const items = [["/", "今日"], ["/vocab", "生词本"], ["/cards", "论点卡"], ["/stats", "周报"], ["/settings", "设置"]];
+    const items = [["/", "今日"], ["/saved", "收藏"], ["/vocab", "生词本"], ["/cards", "论点卡"], ["/stats", "周报"], ["/settings", "设置"]];
     return `<header class="top"><div class="wrap">
       <div class="logo">观词<span>·</span>渡</div>
       <nav>${items.map(([u, t]) => `<a href="#${u}" class="${active === u ? "on" : ""}">${t}</a>`).join("")}</nav>
@@ -262,12 +267,20 @@
     const { list, total, lvl } = pickSet();
     const mins = Math.max(3, Math.round(total / 112));
     const links = pickLinks(3);
+    const resume = lastReadable();
+    const savedTop = SAVED.slice(0, 3);
     document.body.innerHTML = `${navBar("/")}
     <div class="wrap">
       <div class="hero">
         <h1>今天读点什么</h1>
         <p>按你选的口径配好了一组，读完大约 ${mins} 分钟。文章全部来自开放授权源，正文原样不改。</p>
       </div>
+      ${resume ? `<a class="resume" href="#/read/${resume.a.id}">
+        <span class="rk">接着上次</span>
+        <span class="rt">${esc(resume.a.title)}</span>
+        <span class="rm">读到第 ${resume.pos.p + 1} 段 · ${resume.a.words} 词 · ${new Date(resume.pos.ts).toISOString().slice(5, 10)}</span>
+        <span class="ra">继续 →</span>
+      </a>` : ""}
       <div class="controls">
         <div class="seg" id="segPurpose">
           <button data-v="cet6" class="${S.purpose === "cet6" ? "on" : ""}">六级</button>
@@ -299,6 +312,21 @@
             <div class="side"><a href="#/read/${a.id}"><button class="primary">开始读</button></a></div>
           </div>`).join("")}
       </div>
+      ${savedTop.length ? `<div class="section-t">收藏 · 稍后读 <a href="#/saved" style="font-weight:400;font-size:12px;margin-left:8px">全部 ${SAVED.length} 篇 ›</a></div>
+      <div class="list">
+        ${savedTop.map((s) => `<div class="acard">
+          <div class="body">
+            <h3><a href="#/read/${s.id}">${esc(s.title)}</a></h3>
+            <div class="meta">
+              <span class="chip lvl">${esc(s.cefr || "")}</span>
+              <span class="chip">${esc(s.topic || "")}</span>
+              <span>${s.words || 0} 词 · 约 ${Math.max(2, Math.round((s.words || 0) / 112))} 分钟</span>
+              ${POS[s.id] ? '<span class="chip">读到一半</span>' : ""}
+            </div>
+          </div>
+          <div class="side"><a href="#/read/${s.id}"><button class="ghost">${POS[s.id] ? "接着读" : "打开"}</button></a></div>
+        </div>`).join("")}
+      </div>` : ""}
       ${links.length ? `<div class="section-t">值得一读 · 站外</div>
       <div class="list">
         ${links.map((l) => `<div class="linkcard">
@@ -316,6 +344,83 @@
 
   /* ---------------- 阅读器 ---------------- */
   let readStart = 0, lookedUp = 0, readArticle = null;
+  let posTimer = null;
+
+  /* 收藏与读到哪里：都只存本地，不联网。收藏存快照元数据（标题/题材/词数），
+     正文按需再拉；进度只存滚动像素与段落号，几十字节一条。 */
+  const isSaved = (id) => SAVED.some((x) => x.id === id);
+  function toggleSaved(a) {
+    if (isSaved(a.id)) SAVED = SAVED.filter((x) => x.id !== a.id);
+    else SAVED.unshift({ id: a.id, title: a.title, topic: a.topic, cefr: a.cefr, words: a.words, url: a.url, source: a.source, ts: now() });
+    save("saved", SAVED);
+    return isSaved(a.id);
+  }
+  function bindSaveBtn(a) {
+    const b = $("#saveBtn");
+    if (!b) return;
+    b.onclick = () => {
+      const on = toggleSaved(a);
+      b.textContent = on ? "已收藏" : "收藏";
+      toast(on ? "已加入收藏" : "已从收藏移除");
+    };
+  }
+  function trackProgress(a) {
+    if (scrollHandler) { window.removeEventListener("scroll", scrollHandler); scrollHandler = null; }
+    const art = $("#art");
+    if (!art) return;
+    scrollHandler = () => {
+      clearTimeout(posTimer);
+      posTimer = setTimeout(() => {
+        let idx = 0;
+        art.querySelectorAll("p").forEach((p, i) => { if (p.offsetTop - 140 <= window.scrollY) idx = i; });
+        if (idx === 0 && window.scrollY < 200) return;   // 刚打开就别记
+        POS[a.id] = { p: idx, y: Math.round(window.scrollY), ts: now() };
+        const ids = Object.keys(POS).sort((x, y) => POS[y].ts - POS[x].ts);
+        ids.slice(120).forEach((k) => delete POS[k]);    // 只留最近 120 条
+        push("pos", POS);
+      }, 500);
+    };
+    window.addEventListener("scroll", scrollHandler, { passive: true });
+  }
+  function lastReadable() {
+    const ids = Object.keys(POS).sort((x, y) => POS[y].ts - POS[x].ts);
+    for (const id of ids) {
+      const a = DB.articles.find((x) => x.id === id);
+      if (a && POS[id].y > 200) return { a, pos: POS[id] };
+    }
+    return null;
+  }
+  function viewSaved() {
+    document.body.innerHTML = `${navBar("/saved")}
+    <div class="wrap page">
+      <h1>收藏</h1>
+      <p class="sub">共 ${SAVED.length} 篇。读到一半退出的文章也会留在这里，点开接着读。</p>
+      ${SAVED.length ? `<div class="list">${SAVED.map((s) => {
+        const alive = DB.articles.some((x) => x.id === s.id);   // 库里只留 60 天，旧收藏可能已下架
+        return `<div class="acard">
+        <div class="body">
+          <h3>${alive ? `<a href="#/read/${s.id}">${esc(s.title)}</a>` : esc(s.title)}</h3>
+          <div class="meta">
+            <span class="chip lvl">${esc(s.cefr || "")}</span>
+            <span class="chip">${esc(s.topic || "")}</span>
+            <span>${s.words || 0} 词 · 约 ${Math.max(2, Math.round((s.words || 0) / 112))} 分钟</span>
+            <span>收藏于 ${new Date(s.ts).toISOString().slice(0, 10)}</span>
+            ${READ.includes(s.id) ? '<span class="chip">已读</span>' : ""}
+            ${alive ? (POS[s.id] ? '<span class="chip">读到一半</span>' : "") : '<span class="chip warn">已下架</span>'}
+          </div>
+        </div>
+        <div class="side">
+          ${alive ? `<a href="#/read/${s.id}"><button class="primary">${POS[s.id] ? "接着读" : "开始读"}</button></a>`
+                  : (s.url ? `<a href="${esc(s.url)}" target="_blank" rel="noopener"><button class="ghost">原文 ↗</button></a>` : "")}
+          <button class="ghost" data-un="${s.id}">✕</button>
+        </div>
+      </div>`; }).join("")}</div>` : `<div class="empty">还没有收藏。阅读页右上角点「收藏」即可。</div>`}
+    </div>`;
+    bindChrome();
+    $$("[data-un]").forEach((b) => (b.onclick = () => {
+      SAVED = SAVED.filter((x) => x.id !== b.dataset.un); save("saved", SAVED); viewSaved();
+    }));
+  }
 
   function viewReader(id) {
     const a = DB.articles.find((x) => x.id === id);
@@ -344,6 +449,7 @@
           <button class="ghost" id="fsUp">A+</button>
           <button class="ghost" id="lhBtn">行距</button>
           <button class="ghost" id="vhitBtn">生词重逢 ${S.vhit ? "开" : "关"}</button>
+          <button class="ghost" id="saveBtn">${isSaved(a.id) ? "已收藏" : "收藏"}</button>
           <button class="ghost" id="doneBtn">标记读完</button>
           <a href="${esc(a.url)}" target="_blank" rel="noopener" style="margin-left:auto"><button class="ghost">原文 ↗</button></a>
         </div>
@@ -372,6 +478,12 @@
     a.body.forEach((p, i) => renderPara(a, i));
     bindReaderEvents(a, hls);
     mountQuiz(a);
+    bindSaveBtn(a);
+    trackProgress(a);
+    const back = POS[a.id];
+    if (back && back.y > 200) {
+      setTimeout(() => { window.scrollTo(0, back.y); toast("接着上次的位置"); }, 80);
+    }
 
     loadDict().then(() => {
       if (S.vhit) a.body.forEach((p, i) => renderPara(a, i));
@@ -805,6 +917,7 @@ ${cfg.hint}
         <span style="flex:1"></span>
         <select id="expSel">
           <option value="xlsx">导出 Excel (CSV)</option>
+          <option value="momo">导出墨墨词单 (.txt)</option>
           <option value="eudic">导出欧路生词本 (.txt)</option>
           <option value="anki">导出 Anki (.txt)</option>
           <option value="md">导出 Markdown</option>
@@ -849,6 +962,11 @@ ${cfg.hint}
       const txt = list.map((v) => `${v.w}\t${v.trans.replace(/\s+/g, " ")}`).join("\r\n");
       dl(`欧路生词本_${d}.txt`, "\ufeff" + txt, "text/plain;charset=utf-8");
       toast("手机欧路：生词本 → + → 从文件导入");
+    } else if (kind === "momo") {
+      // 墨墨的自定义词单只认词，释义由它自己按词库匹配，带释义反而可能串行
+      const txt = list.map((v) => v.w).join("\r\n");
+      dl(`墨墨词单_${d}.txt`, "\ufeff" + txt, "text/plain;charset=utf-8");
+      toast("墨墨：我的 → 自定义单词本 → 导入，选这个 txt");
     } else if (kind === "anki") {
       const head = "#separator:tab\n#html:true\n#columns:Front\tBack\n";
       const txt = head + list.map((v) => `${v.w}\t${esc(v.phon ? `[${v.phon}] ` : "")}${esc(v.trans)}<br><i>${esc(v.ctx || "")}</i>`).join("\n");
@@ -1036,9 +1154,10 @@ ${cfg.hint}
     LOG[d] = LOG[d] || { words: 0, ms: 0, arts: 0, new: 0 };
     LOG[d].words += a.words; LOG[d].ms += ms; LOG[d].arts += 1;
     if (!READ.includes(a.id)) READ.push(a.id);
+    delete POS[a.id];
     seen[d] = seen[d] || { n: 0, words: 0 };
     seen[d].words += a.words;
-    save("log", LOG); save("read", READ);
+    save("log", LOG); save("read", READ); save("pos", POS);
     toast(`记下了：${a.words} 词 · ${Math.max(1, Math.round(ms / 60000))} 分钟`);
     setTimeout(() => (location.hash = "/"), 800);
   }
