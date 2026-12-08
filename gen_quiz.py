@@ -46,18 +46,27 @@ LIMIT = int(os.environ.get("QUIZ_LIMIT", "20"))
 SHARD_BYTES = 300 * 1024
 
 
-def need_verify():
-    """要不要再花一次调用做「答案唯一性」复核。免费通道额度紧，默认关掉，
-    只保留依据句必须逐字命中原文这一道本地硬校验。"""
-    v = os.environ.get("QUIZ_VERIFY", "auto")
-    if v == "auto":
-        return bool(LLM_KEY)
-    return v != "0"
-
-
-def providers():
-    """按优先级返回可用通道：自有 key → 免费无密钥。任一成功即返回，不继续尝试。"""
+def key_providers():
+    """模型池：可以从 LLM_POOL 一次性配多个厂商/多把 key，一把额度用完自动换下一把。
+    LLM_POOL 是 JSON 数组，每项 {"base","model","key","gap?"}；也可用单 key 的老写法。"""
     out = []
+    raw = os.environ.get("LLM_POOL", "").strip()
+    if raw:
+        try:
+            for i, it in enumerate(json.loads(raw)):
+                base = str(it.get("base", "")).rstrip("/")
+                model = str(it.get("model", "")).strip()
+                key = str(it.get("key", "")).strip()
+                if not (base and model and key):
+                    continue
+                out.append({
+                    "name": f"{model}#{i + 1}", "base": base + "/chat/completions",
+                    "model": model, "gap": float(it.get("gap", 1.0)), "json_mode": True,
+                    "headers": {"Content-Type": "application/json",
+                                "Authorization": "Bearer " + key},
+                })
+        except Exception as e:
+            print(f"LLM_POOL 解析失败，忽略：{e}", flush=True)
     if LLM_KEY:
         out.append({
             "name": f"key:{LLM_MODEL}", "base": LLM_BASE + "/chat/completions",
@@ -65,6 +74,21 @@ def providers():
             "headers": {"Content-Type": "application/json",
                         "Authorization": "Bearer " + LLM_KEY},
         })
+    return out
+
+
+def need_verify():
+    """要不要再花一次调用做「答案唯一性」复核。只有真正配了 key 才开，
+    免费通道额度紧，默认关掉，只保留依据句必须逐字命中原文这一道本地硬校验。"""
+    v = os.environ.get("QUIZ_VERIFY", "auto")
+    if v == "auto":
+        return bool(key_providers())
+    return v != "0"
+
+
+def providers():
+    """按优先级返回可用通道：模型池（自有 key）→ 免费无密钥。"""
+    out = key_providers()
     if ALLOW_FREE:
         out.append({
             "name": f"free:{FREE_MODEL}", "base": FREE_BASE,

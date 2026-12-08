@@ -37,12 +37,15 @@ jobs:
       # 只要标准库，不用装依赖
       - name: Generate quiz
         env:
+          # 模型池：多个免费厂商的 key 一起放进来，一把额度用完自动换下一把
+          LLM_POOL: ${{ secrets.LLM_POOL }}
+          # 单 key 的老写法，仍然有效（LLM_POOL 为空时用）
           LLM_KEY: ${{ secrets.LLM_KEY }}
           LLM_BASE: ${{ vars.LLM_BASE || 'https://open.bigmodel.cn/api/paas/v4' }}
           LLM_MODEL: ${{ vars.LLM_MODEL || 'glm-4-flash' }}
           FREE_LLM: "1"
           FREE_GAP: "12"
-          QUIZ_LIMIT: "6"
+          QUIZ_LIMIT: "8"
         run: python gen_quiz.py
 
       - name: Commit if changed
@@ -56,4 +59,9 @@ jobs:
           fi
           N=$(python -c "import json;print(json.load(open('data/q/index.json'))['count'])" 2>/dev/null || echo 0)
           git commit -m "quiz: $N articles have questions $(date -u +%Y-%m-%dT%H:%M)"
-          git push
+          for i in 1 2 3 4 5; do
+            git pull --rebase --autostash origin main || { git rebase --abort 2>/dev/null; sleep 4; continue; }
+            git push && exit 0
+            sleep 4
+          done
+          echo "push failed after retries"; exit 1
