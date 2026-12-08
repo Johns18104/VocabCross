@@ -4,10 +4,17 @@
 对文章库中还没有题目的文章，调 LLM 出 5 道阅读理解单选题，再跑一次独立校验，
 通过后写进 data/q/ 分片。题目一次生成、全用户共享，运行时零成本。
 
+通道：配了 LLM_KEY 用你自己的（智谱/Groq/DeepSeek 等 OpenAI 兼容服务）；
+没配则自动走免密钥的免费通道，不需要注册、不需要任何配置。
+
 环境变量：
-  LLM_KEY     必填，OpenAI 兼容协议的 key；缺省则安静跳过（不让定时任务失败）
+  LLM_KEY     可选，OpenAI 兼容协议的 key。不填就走免费通道
   LLM_BASE    默认 https://open.bigmodel.cn/api/paas/v4（智谱）
   LLM_MODEL   默认 glm-4-flash
+  FREE_LLM    默认 1，设为 0 可禁用免费通道（只想用自己的 key 时）
+  FREE_BASE   默认 https://text.pollinations.ai/openai
+  FREE_MODEL  默认 openai-fast
+  FREE_GAP    免费通道两次调用的最小间隔秒数，默认 12（匿名额度限速，太快会被 503）
   QUIZ_LIMIT  本次最多处理几篇，默认 20，0 表示不限
 """
 import json
@@ -27,8 +34,35 @@ QUIZ_INDEX = os.path.join(QUIZ_DIR, "index.json")
 LLM_BASE = os.environ.get("LLM_BASE", "https://open.bigmodel.cn/api/paas/v4").rstrip("/")
 LLM_KEY = os.environ.get("LLM_KEY", "").strip()
 LLM_MODEL = os.environ.get("LLM_MODEL", "glm-4-flash")
+
+# 免密钥免费通道：匿名即可调用，不用注册。缺点是慢（单次 8-15 秒）且有速率限制，
+# 所以出题这种离线批处理正好合适，运行时不该调它。
+FREE_BASE = os.environ.get("FREE_BASE", "https://text.pollinations.ai/openai").rstrip("/")
+FREE_MODEL = os.environ.get("FREE_MODEL", "openai-fast")
+FREE_GAP = float(os.environ.get("FREE_GAP", "12"))
+ALLOW_FREE = os.environ.get("FREE_LLM", "1") != "0"
+
 LIMIT = int(os.environ.get("QUIZ_LIMIT", "20"))
 SHARD_BYTES = 300 * 1024
+
+
+def providers():
+    """按优先级返回可用通道：自有 key → 免费无密钥。任一成功即返回，不继续尝试。"""
+    out = []
+    if LLM_KEY:
+        out.append({
+            "name": f"key:{LLM_MODEL}", "base": LLM_BASE + "/chat/completions",
+            "model": LLM_MODEL, "gap": 1.0, "json_mode": True,
+            "headers": {"Content-Type": "application/json",
+                        "Authorization": "Bearer " + LLM_KEY},
+        })
+    if ALLOW_FREE:
+        out.append({
+            "name": f"free:{FREE_MODEL}", "base": FREE_BASE,
+            "model": FREE_MODEL, "gap": FREE_GAP, "json_mode": False,
+            "headers": {"Content-Type": "application/json"},
+        })
+    return out
 
 TYPES = {"detail": "细节题", "vocab": "词义题", "main": "主旨题",
          "infer": "推断题", "ref": "指代题"}
@@ -107,28 +141,47 @@ def emit_quizzes(quizzes):
     return os.path.getsize(QUIZ_INDEX), total
 
 
-def chat(messages, temperature=0.35, retries=3):
-    body = {"model": LLM_MODEL, "messages": messages, "temperature": temperature,
-            "response_format": {"type": "json_object"}}
-    raw = json.dumps(body).encode()
+_LAST = {}
+_DEAD = set()          # 额度用尽的通道，本轮不再尝试（402 重试没有意义）
+
+
+def chat(messages, temperature=0.35, retries=2):
+    """依次尝试可用通道；任一通道拿到内容就返回。全部失败返回 None（上层当次跳过）。"""
     last = None
-    for attempt in range(retries + 1):
-        req = urllib.request.Request(
-            LLM_BASE + "/chat/completions", data=raw,
-            headers={"Content-Type": "application/json", "Authorization": "Bearer " + LLM_KEY})
-        try:
-            with urllib.request.urlopen(req, timeout=120) as r:
-                j = json.loads(r.read().decode())
-            return j["choices"][0]["message"]["content"]
-        except urllib.error.HTTPError as e:
-            last = f"HTTP {e.code} {e.read()[:200]!r}"
-            if e.code in (429, 500, 502, 503, 504):
+    for p in providers():
+        if p["name"] in _DEAD:
+            continue
+        body = {"model": p["model"], "messages": messages, "temperature": temperature}
+        if p["json_mode"]:
+            body["response_format"] = {"type": "json_object"}
+        raw = json.dumps(body).encode()
+        for attempt in range(retries + 1):
+            wait = p["gap"] - (time.time() - _LAST.get(p["name"], 0))
+            if wait > 0:
+                time.sleep(min(wait, 15))
+            _LAST[p["name"]] = time.time()
+            req = urllib.request.Request(p["base"], data=raw, headers=p["headers"])
+            try:
+                with urllib.request.urlopen(req, timeout=180) as r:
+                    j = json.loads(r.read().decode())
+                txt = (j.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+                if txt.strip():
+                    return txt
+                last = f"{p['name']} 空回复"
+            except urllib.error.HTTPError as e:
+                last = f"{p['name']} HTTP {e.code}"
+                if e.code == 402:          # 匿名额度用完：等也没用，本轮放弃这条通道
+                    _DEAD.add(p["name"])
+                    print(f"    {p['name']} 额度用尽，本轮停用", flush=True)
+                    break
+                if e.code in (429, 500, 502, 503, 504):
+                    # 免费通道限速时给的是 10 秒左右，留足退避
+                    time.sleep(max(p["gap"], 10) * (attempt + 1))
+                    continue
+                break
+            except Exception as e:
+                last = f"{p['name']} {e!r}"
                 time.sleep(3 * (attempt + 1))
-                continue
-            break
-        except Exception as e:
-            last = repr(e)
-            time.sleep(2 * (attempt + 1))
     print(f"    LLM fail: {last}", flush=True)
     return None
 
@@ -247,9 +300,11 @@ def build(article, quizzes):
 
 
 def main():
-    if not LLM_KEY:
-        print("LLM_KEY 未配置，跳过出题", flush=True)
+    chans = providers()
+    if not chans:
+        print("没有可用通道（LLM_KEY 未配置且 FREE_LLM=0），跳过出题", flush=True)
         return 0
+    print("通道：" + " → ".join(c["name"] for c in chans), flush=True)
     articles = load_articles()
     quizzes = load_quizzes()
     todo = [a for a in articles if a["id"] not in quizzes]
@@ -259,6 +314,9 @@ def main():
 
     made = 0
     for n, a in enumerate(todo, 1):
+        if all(c["name"] in _DEAD for c in chans):
+            print("所有通道额度已用尽，本次提前结束（已生成的部分已落盘）", flush=True)
+            break
         print(f"[{n}/{len(todo)}] {a['title'][:60]}", flush=True)
         q = build(a, quizzes)
         if q:

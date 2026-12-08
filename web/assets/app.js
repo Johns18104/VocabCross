@@ -404,6 +404,93 @@
     return (pack.items || []).find((x) => x.a === a.id) || null;
   }
 
+  /* 运行时出题：题库里还没有这篇时，用免密钥的免费模型现场生成一套。
+     不配任何 key 也能用，代价是慢（20-40 秒）且免费额度有限，所以结果会存在本地。 */
+  const QGEN_KEY = "vc_qgen";
+  const FREE_LLM = "https://text.pollinations.ai/openai";
+  const FREE_MODEL = "openai-fast";
+  const QSYS = "你是一位给中国英语学习者出阅读理解题的老师。题目只用来检查读者是否真的读懂了这篇文章，" +
+    "不是模拟考试真题，不必迁就某年真题的风格。出题要克制、准确，宁可朴素也不要含糊。";
+  const QSET = {
+    cet6: { label: "六级侧重", fifth: "infer", hint: "第五题出推断题：需要结合一两句推出结论或因果，不能直接照抄原文。" },
+    ielts: { label: "雅思侧重", fifth: "ref", hint: "第五题出指代题：问某句里 this / these / they / such 这类词指的是什么，选项必须用同义改写，不能照抄原文。" },
+  };
+
+  function localQuizzes() {
+    try { return JSON.parse(localStorage.getItem(QGEN_KEY) || "{}"); } catch (e) { return {}; }
+  }
+  function localQuiz(a) {
+    return localQuizzes()[a.id] || null;
+  }
+  function evOk(ev, hay) {
+    const n = normTxt(ev).replace(/^["'\s]+|["'\s]+$/g, "");
+    if (n.length < 24) return false;
+    if (hay.includes(n)) return true;
+    // 模型偶尔会自动加省略号，允许首尾各匹配一段
+    const head = n.slice(0, 60), tail = n.slice(-60);
+    return hay.includes(head) && hay.includes(tail);
+  }
+
+  async function genQuizOnline(a, purpose) {
+    const cfg = QSET[purpose] || QSET.cet6;
+    const body = (a.body || []).join("\n\n").slice(0, 9000);
+    const user = `文章标题：${a.title}
+难度：${a.cefr || "B2"}，${a.words || 0} 词
+
+正文：
+${body}
+
+请出 5 道单选题，题型固定为：2 道细节题、1 道词义题、1 道主旨题，以及 1 道${cfg.fifth}题。
+${cfg.hint}
+
+硬性要求：
+1. 题干和选项用英文；选项必须用同义改写，不要照抄原文短语（词义题问的那个词本身除外）。
+2. 四个选项长度接近，都必须在语法和文章语境上讲得通；干扰项要做成"读快了会选"的那种，
+   不能一眼排除，也不能靠常识就能猜出答案。
+3. evidence 字段必须逐字摘自原文，是能直接支撑正确答案的那一句，不要改写、不要拼接。
+4. explain 用中文，先讲正确答案为什么对，再用一句话说明最容易误选的干扰项错在哪里。
+
+只输出 JSON，格式：
+{"items":[{"type":"detail","stem":"...","options":["...","...","...","..."],"answer":0,"evidence":"...","explain":"..."}]}
+其中 answer 是正确选项的下标（0-3），type 取 detail / vocab / main / ${cfg.fifth}。`;
+
+    const r = await fetch(FREE_LLM, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: FREE_MODEL, temperature: 0.35,
+        messages: [{ role: "system", content: QSYS }, { role: "user", content: user }],
+      }),
+    });
+    if (!r.ok) {
+      const why = r.status === 402 ? "免费额度今天用完了，明天再试，或先读别的篇目"
+        : r.status === 429 || r.status === 503 ? "免费通道正在排队，等一会儿再点"
+        : "免费通道暂时不可用（" + r.status + "）";
+      throw new Error(why);
+    }
+    const j = await r.json();
+    const text = ((j.choices || [{}])[0].message || {}).content || "";
+    const t = text.replace(/^```(?:json)?|```$/gm, "").trim();
+    const i = t.indexOf("{"), k = t.lastIndexOf("}");
+    if (i < 0 || k <= i) throw new Error("模型返回的格式不对，再点一次试试");
+    let data;
+    try { data = JSON.parse(t.slice(i, k + 1)); } catch (e) { throw new Error("模型返回的格式不对，再点一次试试"); }
+
+    const hay = normTxt((a.body || []).join(" "));
+    const items = (data.items || []).filter((it) =>
+      it && Array.isArray(it.options) && it.options.length === 4 && it.stem && it.explain &&
+      Number.isInteger(it.answer) && it.answer >= 0 && it.answer <= 3 &&
+      evOk(it.evidence, hay)
+    ).slice(0, 5);
+    if (items.length < 4) throw new Error("生成的题目没通过校验，再点一次试试");
+
+    const pack = { a: a.id, t: a.title, sets: { [purpose]: { label: cfg.label, items } } };
+    const all = localQuizzes();
+    all[a.id] = pack;
+    try { localStorage.setItem(QGEN_KEY, JSON.stringify(all)); } catch (e) {}
+    return pack;
+  }
+
   function mountQuiz(a) {
     const box = $("#quizbox");
     if (!box) return;
@@ -411,12 +498,26 @@
       <button class="ghost" id="quizStart">开始</button>`;
     $("#quizStart").onclick = async () => {
       box.innerHTML = `<div class="qh"><b>读后自测</b><span>载入题目…</span></div>`;
-      const q = await quizOf(a);
-      if (!q) {
-        box.innerHTML = `<div class="qh"><b>读后自测</b><span>这篇暂无题目，等题库下次更新</span></div>`;
-        return;
-      }
-      renderQuiz(box, a, q);
+      const q = (await quizOf(a)) || localQuiz(a);
+      if (q) return renderQuiz(box, a, q);
+      const cached = QSET[S.purpose] ? S.purpose : "cet6";
+      box.innerHTML = `<div class="qh"><b>读后自测</b><span>题库里还没有这篇的题</span></div>
+        <p class="sub" style="margin:0 0 12px">可以用免费模型现场出一套（${esc(QSET[cached].label)}，5 题），
+        大约 20–40 秒。生成的题目会留在本机，下次不用重出。</p>
+        <button class="ghost" id="quizGen">免费生成题目</button>
+        <span class="sub" id="quizGenTip" style="margin-left:10px"></span>`;
+      $("#quizGen").onclick = async () => {
+        const btn = $("#quizGen"), tip = $("#quizGenTip");
+        btn.disabled = true; btn.style.opacity = .6;
+        tip.textContent = "正在生成，请别关页面…";
+        try {
+          const pack = await genQuizOnline(a, cached);
+          renderQuiz(box, a, pack);
+        } catch (e) {
+          btn.disabled = false; btn.style.opacity = 1;
+          tip.textContent = e.message || "生成失败";
+        }
+      };
     };
   }
 

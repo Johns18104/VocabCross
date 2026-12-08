@@ -15,6 +15,7 @@ on:
   push:
     paths:
       - "fetch.py"
+      - "gen_quiz.py"
       - "requirements.txt"
       - "lexicon.json"
       - ".github/workflows/daily.yml"
@@ -29,7 +30,7 @@ concurrency:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -50,12 +51,15 @@ jobs:
           KEEP_DAYS: "60"
         run: python fetch.py
 
-      # 新增文章出题：一次生成、全用户共享。没配 LLM_KEY 时脚本自己跳过，不会让任务失败
+      # 新增文章出题：一次生成、全用户共享。
+      # LLM_KEY 不是必填——没配就自动走免密钥的免费通道，只是慢一些
       - name: Generate quiz
         env:
           LLM_KEY: ${{ secrets.LLM_KEY }}
           LLM_BASE: ${{ vars.LLM_BASE || 'https://open.bigmodel.cn/api/paas/v4' }}
           LLM_MODEL: ${{ vars.LLM_MODEL || 'glm-4-flash' }}
+          FREE_LLM: "1"
+          FREE_GAP: "12"
           QUIZ_LIMIT: "20"
         run: python gen_quiz.py
 
