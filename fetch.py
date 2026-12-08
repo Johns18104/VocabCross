@@ -13,6 +13,7 @@ import json
 import hashlib
 import os
 import re
+import shutil
 import sys
 import time
 
@@ -473,12 +474,20 @@ def load_library():
 
 
 def emit(articles, links):
-    """写出 index.json（元数据，约百 KB）+ data/s/N.json（正文分片，每片 <350KB）
-    单文件压在 GitHub contents API 的 1MB 返回上限以内，前端按需只拉一片。"""
-    os.makedirs(SHARD_DIR, exist_ok=True)
-    for f in os.listdir(SHARD_DIR):
-        if f.endswith(".json"):
-            os.remove(os.path.join(SHARD_DIR, f))
+    """写出 index.json（元数据，约 90KB）+ data/s/<版本>/N.json（正文分片，每片 <96KB）
+
+    分片放在「版本目录」下，是有原因的：前端优先走 jsDelivr（境内快 5 倍），
+    而 CDN 对同一路径有小时级缓存，purge 也不一定当场生效。
+    每次重排都会换路径，旧内容永远不会顶替新内容——缓存过期这件事就此消失。
+    代价是旧版本目录要在写盘时清掉，否则仓库里会攒一堆没人读的分片。"""
+    ver = time.strftime("%Y%m%d%H%M")
+    for name in os.listdir(SHARD_DIR) if os.path.isdir(SHARD_DIR) else []:
+        p = os.path.join(SHARD_DIR, name)
+        if os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+        elif name.endswith(".json"):
+            os.remove(p)
+    os.makedirs(os.path.join(SHARD_DIR, ver), exist_ok=True)
 
     arts = sorted(articles, key=lambda a: a["id"])
     chunks, cur, size = [], [], 0
@@ -492,7 +501,7 @@ def emit(articles, links):
 
     shards = []
     for i, ch in enumerate(chunks):
-        rel = f"s/{i}.json"
+        rel = f"s/{ver}/{i}.json"
         with open(os.path.join(DATA_DIR, rel), "w", encoding="utf-8") as f:
             json.dump({"articles": ch}, f, ensure_ascii=False, separators=(",", ":"))
         shards.append({"file": rel, "count": len(ch), "ids": [a["id"] for a in ch]})

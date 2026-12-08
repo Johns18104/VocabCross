@@ -20,6 +20,7 @@
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import urllib.error
@@ -158,10 +159,17 @@ def save_fails(d):
 
 
 def emit_quizzes(quizzes):
+    """分片同样放进版本目录：题库每 2 小时重写一次，若沿用固定路径，
+    CDN 上那份很可能是上一篇的旧内容，前端就会读到「这篇没题」。"""
+    ver = time.strftime("%Y%m%d%H%M")
     os.makedirs(QUIZ_DIR, exist_ok=True)
     for f in os.listdir(QUIZ_DIR):
-        if f.endswith(".json") and f != "index.json" and not f.startswith("_"):
-            os.remove(os.path.join(QUIZ_DIR, f))
+        p = os.path.join(QUIZ_DIR, f)
+        if os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+        elif f.endswith(".json") and f != "index.json" and not f.startswith("_"):
+            os.remove(p)
+    os.makedirs(os.path.join(QUIZ_DIR, ver), exist_ok=True)
 
     dest = dict(quizzes)
     ids = sorted(dest)
@@ -178,7 +186,7 @@ def emit_quizzes(quizzes):
 
     shards = []
     for k, ch in enumerate(chunks):
-        rel = f"q/{k}.json"
+        rel = f"q/{ver}/{k}.json"
         with open(os.path.join(DATA_DIR, rel), "w", encoding="utf-8") as f:
             json.dump({"items": [dest[i] for i in ch]}, f, ensure_ascii=False, separators=(",", ":"))
         shards.append({"file": rel, "count": len(ch), "ids": ch})
