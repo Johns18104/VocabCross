@@ -55,16 +55,17 @@ jobs:
         run: |
           git config user.name  "vocabcross-bot"
           git config user.email "vocabcross-bot@users.noreply.github.com"
-          git add data/q
-          if git diff --staged --quiet; then
-            echo "no change"
-            exit 0
-          fi
-          N=$(python -c "import json;print(json.load(open('data/q/index.json'))['count'])" 2>/dev/null || echo 0)
-          git commit -m "quiz: $N articles have questions $(date -u +%Y-%m-%dT%H:%M)"
+          # 先把本地索引丢掉（分片目录是新增文件，不受影响），拉完远端再重建。
+          # 索引是一行 JSON 整体重写，两轮同时推必冲突，重建就没有这个问题。
+          git checkout -- data/q/index.json 2>/dev/null || true
           for i in 1 2 3 4 5; do
-            git pull --rebase --autostash origin main || { git rebase --abort 2>/dev/null; sleep 4; continue; }
-            git push && exit 0
+            git pull --rebase --autostash origin main -q || { git rebase --abort 2>/dev/null; sleep 5; continue; }
+            python gen_quiz.py --reindex
+            git add -A data/q
+            if git diff --cached --quiet; then echo "no change"; exit 0; fi
+            N=$(python -c "import json;print(json.load(open('data/q/index.json'))['count'])" 2>/dev/null || echo 0)
+            git commit -q -m "quiz: $N articles have questions $(date -u +%Y-%m-%dT%H:%M)"
+            git push -q && exit 0
             sleep 4
           done
           echo "push failed after retries"; exit 1

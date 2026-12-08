@@ -144,6 +144,29 @@ def load_quizzes():
 FAILS = os.path.join(QUIZ_DIR, "_fails.json")
 
 
+def load_quizzes_from_disk():
+    """不认 index.json，直接把题库目录下所有版本分片读出来合并，同一篇以晚的版本为准。
+    索引是一行 JSON 整体重写，两轮撞在一起推送必然冲突；推送前用磁盘上的真实内容
+    重建一遍索引，就不会出现「谁把谁盖掉」。"""
+    out = {}
+    if not os.path.isdir(QUIZ_DIR):
+        return out
+    for ver in sorted(d for d in os.listdir(QUIZ_DIR)
+                      if os.path.isdir(os.path.join(QUIZ_DIR, d))):
+        vd = os.path.join(QUIZ_DIR, ver)
+        for f in sorted(os.listdir(vd)):
+            if not f.endswith(".json"):
+                continue
+            try:
+                items = json.load(open(os.path.join(vd, f), encoding="utf-8")).get("items", [])
+            except Exception:
+                continue
+            for it in items:
+                if it.get("a"):
+                    out[it["a"]] = it
+    return out
+
+
 def load_fails():
     if not os.path.exists(FAILS):
         return {}
@@ -410,6 +433,12 @@ def save_run_log(todo, made, total):
 
 
 def main():
+    if "--reindex" in sys.argv:
+        merged = load_quizzes_from_disk()
+        i_kb, q_kb = emit_quizzes(merged)
+        print(f"reindex {len(merged)} quizzes | index {round(i_kb/1024)}KB "
+              f"| shards {round(q_kb/1024)}KB", flush=True)
+        return 0
     chans = providers()
     if not chans:
         print("没有可用通道（LLM_KEY 未配置且 FREE_LLM=0），跳过出题", flush=True)
