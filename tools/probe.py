@@ -15,7 +15,7 @@ import urllib.request
 def probe(name, base, model, key, json_mode=True):
     body = {"model": model,
             "messages": [{"role": "user", "content": '只输出JSON：{"ok":1}'}],
-            "temperature": 0, "max_tokens": 20}
+            "temperature": 0, "max_tokens": 300}
     if json_mode:
         body["response_format"] = {"type": "json_object"}
     headers = {"Content-Type": "application/json"}
@@ -41,14 +41,26 @@ def probe(name, base, model, key, json_mode=True):
 
 out = []
 raw = os.environ.get("LLM_POOL", "").strip()
+pool_entries = []
 if raw:
     try:
-        for i, it in enumerate(json.loads(raw)):
+        pool_entries = json.loads(raw)
+        for i, it in enumerate(pool_entries):
             out.append(probe(f"pool#{i + 1}", it.get("base", ""), it.get("model", ""), it.get("key", "")))
     except Exception as e:
         out.append({"name": "LLM_POOL", "ok": False, "error": f"解析失败：{e}"})
 else:
     out.append({"name": "LLM_POOL", "ok": False, "error": "secret 为空"})
+
+# 某个厂商挂了，往往只是那个型号在拥塞（Gemini 的 503 就是按型号算的）。
+# 用池里已有的同厂商 key 顺手把备选型号也试一遍，不用再多配 secret。
+GEMINI_ALT = ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.3-flash",
+              "gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-flash-latest"]
+for it in pool_entries:
+    if "generativelanguage.googleapis.com" in str(it.get("base", "")):
+        for m in GEMINI_ALT:
+            out.append(probe("gemini-alt", it.get("base", ""), m, it.get("key", "")))
+        break
 
 # 免密钥兜底通道也探一下，确认 runner 能直连
 out.append(probe("free:pollinations", "https://text.pollinations.ai/openai", "openai-fast", "", json_mode=False))
