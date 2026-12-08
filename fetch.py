@@ -118,42 +118,8 @@ BAD_TITLE = re.compile(
     r"we.re looking|job opening|podcast:|video:|quiz|weekly roundup|letters to the editor",
     re.I)
 
-# 政治敏感题材：用户明确要求不选。标题命中即丢弃，正文按密度判断
-POLITICS = re.compile(
-    r"\b(trump|biden|harris|obama|republican|democrat|senate|congress|election|"
-    r"impeach|partisan|kremlin|putin|zelensk|netanyahu|parliament|referendum|"
-    r"brexit|coup|sanctions|military strike|white house|gop|labour party|"
-    r"conservative party|prime minister|president\'?s party)\b", re.I)
-POLITICS_DENSITY = 0.004   # 每千词出现 4 次以上视为政治稿
-
-
-def is_political(title, text):
-    if POLITICS.search(title):
-        return True
-    n = wc(text) or 1
-    return len(POLITICS.findall(text)) / n > POLITICS_DENSITY
-
-
-# 敏感题材：不做开关，一律不入库。宁可少几篇，也不要阅读时被这些话题打断。
-SENSITIVE = re.compile(
-    r"\b(lgbt\w*|gay|lesbian|transgender|queer|intersex|same-sex|"
-    r"abortion\w*|"
-    r"mass shooting|school shooting|gun control|gun laws?|"
-    r"racis\w+|racial slur|white suprem\w+|apartheid|ethnic cleansing|genocide|"
-    r"rape|raped|rapist|sexual assault|sexual abuse|child abuse|"
-    r"jihad\w*|islamist\w*|sectarian|blasphemy|sharia)\b",
-    re.I)
-SENSITIVE_HITS = 2          # 正文里命中 2 次以上即判定为敏感题材
-
-
-def is_sensitive(title, text):
-    if SENSITIVE.search(title):
-        return True
-    return len(SENSITIVE.findall(text)) >= SENSITIVE_HITS
-
-
-def is_blocked(title, text):
-    return is_political(title, text) or is_sensitive(title, text)
+# 政治/敏感题材的判定统一放在 filters.py：抓取和清理旧库共用一份规则
+from filters import is_blocked, is_political, is_sensitive, block_reason  # noqa: E402
 
 
 # 正文里混进来的版块残留
