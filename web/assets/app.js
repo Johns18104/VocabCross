@@ -463,7 +463,7 @@ ${cfg.hint}
       }),
     });
     if (!r.ok) {
-      const why = r.status === 402 ? "免费额度今天用完了，明天再试，或先读别的篇目"
+      const why = r.status === 402 ? "免费额度暂时用完了，过一会儿再点，或先读别的篇目"
         : r.status === 429 || r.status === 503 ? "免费通道正在排队，等一会儿再点"
         : "免费通道暂时不可用（" + r.status + "）";
       throw new Error(why);

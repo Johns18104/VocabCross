@@ -318,7 +318,7 @@ def build(article, have=None):
         if not items:
             print(f"    {key}: 生成失败", flush=True)
             continue
-        clean = sanitize(article, items, verify(article, items) if need_verify() else [])
+        clean = sanitize(article, items, verify(article, items) if need_verify() else {})
         if len(clean) < 4:
             print(f"    {key}: 校验后只剩 {len(clean)} 题，丢弃", flush=True)
             continue
