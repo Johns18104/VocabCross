@@ -46,6 +46,15 @@ LIMIT = int(os.environ.get("QUIZ_LIMIT", "20"))
 SHARD_BYTES = 300 * 1024
 
 
+def need_verify():
+    """要不要再花一次调用做「答案唯一性」复核。免费通道额度紧，默认关掉，
+    只保留依据句必须逐字命中原文这一道本地硬校验。"""
+    v = os.environ.get("QUIZ_VERIFY", "auto")
+    if v == "auto":
+        return bool(LLM_KEY)
+    return v != "0"
+
+
 def providers():
     """按优先级返回可用通道：自有 key → 免费无密钥。任一成功即返回，不继续尝试。"""
     out = []
@@ -107,10 +116,27 @@ def load_quizzes():
     return out
 
 
+FAILS = os.path.join(QUIZ_DIR, "_fails.json")
+
+
+def load_fails():
+    if not os.path.exists(FAILS):
+        return {}
+    try:
+        return json.load(open(FAILS, encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_fails(d):
+    os.makedirs(QUIZ_DIR, exist_ok=True)
+    json.dump(d, open(FAILS, "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
+
+
 def emit_quizzes(quizzes):
     os.makedirs(QUIZ_DIR, exist_ok=True)
     for f in os.listdir(QUIZ_DIR):
-        if f.endswith(".json") and f != "index.json":
+        if f.endswith(".json") and f != "index.json" and not f.startswith("_"):
             os.remove(os.path.join(QUIZ_DIR, f))
 
     dest = dict(quizzes)
@@ -282,18 +308,22 @@ def sanitize(article, items, verdicts):
     return ok
 
 
-def build(article, quizzes):
-    sets = {}
+def build(article, have=None):
+    """只补缺失的套别，一次只出一套——免费通道额度很紧，这样才能多覆盖几篇。"""
+    sets = dict(have or {})
     for key in ("cet6", "ielts"):
+        if key in sets:
+            continue
         items = gen_set(article, key, sets.get("cet6", {}).get("items") if key == "ielts" else None)
         if not items:
             print(f"    {key}: 生成失败", flush=True)
             continue
-        clean = sanitize(article, items, verify(article, items))
+        clean = sanitize(article, items, verify(article, items) if need_verify() else [])
         if len(clean) < 4:
             print(f"    {key}: 校验后只剩 {len(clean)} 题，丢弃", flush=True)
             continue
         sets[key] = {"label": SETS[key]["label"], "items": clean}
+        break
     if not sets:
         return None
     return {"a": article["id"], "t": article["title"], "sets": sets}
@@ -304,10 +334,17 @@ def main():
     if not chans:
         print("没有可用通道（LLM_KEY 未配置且 FREE_LLM=0），跳过出题", flush=True)
         return 0
-    print("通道：" + " → ".join(c["name"] for c in chans), flush=True)
+    print("通道：" + " → ".join(c["name"] for c in chans)
+          + ("｜模型自检：开" if need_verify() else "｜模型自检：关（省额度，只做依据句本地校验）"), flush=True)
     articles = load_articles()
     quizzes = load_quizzes()
-    todo = [a for a in articles if a["id"] not in quizzes]
+    fails = load_fails()
+
+    # 先补一篇都没有的，再补只有半套的；反复失败的直接跳过，别堵住队列
+    todo = [a for a in articles
+            if len((quizzes.get(a["id"]) or {}).get("sets", {})) < len(SETS)
+            and fails.get(a["id"], 0) < 3]
+    todo.sort(key=lambda a: (len((quizzes.get(a["id"]) or {}).get("sets", {})), -(a.get("words") or 0)))
     print(f"articles {len(articles)} | quizzes {len(quizzes)} | todo {len(todo)}", flush=True)
     if LIMIT:
         todo = todo[:LIMIT]
@@ -318,11 +355,15 @@ def main():
             print("所有通道额度已用尽，本次提前结束（已生成的部分已落盘）", flush=True)
             break
         print(f"[{n}/{len(todo)}] {a['title'][:60]}", flush=True)
-        q = build(a, quizzes)
+        q = build(a, (quizzes.get(a["id"]) or {}).get("sets"))
         if q:
             quizzes[a["id"]] = q
             made += 1
+            fails.pop(a["id"], None)
             emit_quizzes(quizzes)          # 每篇落盘一次，中途失败也不白干
+        else:
+            fails[a["id"]] = fails.get(a["id"], 0) + 1
+            save_fails(fails)
         time.sleep(1)
 
     i_kb, q_kb = emit_quizzes(quizzes)
