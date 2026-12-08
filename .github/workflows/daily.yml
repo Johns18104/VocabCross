@@ -10,6 +10,14 @@ on:
         description: "本次最多新增篇数"
         required: false
         default: "40"
+  # 手动触发用：改一下脚本/配置并 push 就会跑一次
+  # 机器人只提交 data/articles.json，不在下面的路径里，所以不会自触发循环
+  push:
+    paths:
+      - "fetch.py"
+      - "requirements.txt"
+      - "lexicon.json"
+      - ".github/workflows/daily.yml"
 
 permissions:
   contents: write
@@ -43,8 +51,8 @@ jobs:
 
       - name: Commit if changed
         run: |
-          git config user.name  "en-reader-feed-bot"
-          git config user.email "en-reader-feed-bot@users.noreply.github.com"
+          git config user.name  "vocabcross-bot"
+          git config user.email "vocabcross-bot@users.noreply.github.com"
           git add data/articles.json
           if git diff --staged --quiet; then
             echo "no change"
