@@ -11,7 +11,7 @@ on:
         required: false
         default: "40"
   # 手动触发用：改一下脚本/配置并 push 就会跑一次
-  # 机器人只提交 data/articles.json，不在下面的路径里，所以不会自触发循环
+  # 机器人只提交 data/，不在下面的路径里，所以不会自触发循环
   push:
     paths:
       - "fetch.py"
@@ -53,11 +53,11 @@ jobs:
         run: |
           git config user.name  "vocabcross-bot"
           git config user.email "vocabcross-bot@users.noreply.github.com"
-          git add data/articles.json
+          git add data/index.json data/s
           if git diff --staged --quiet; then
             echo "no change"
             exit 0
           fi
-          COUNT=$(python -c "import json;print(len(json.load(open('data/articles.json'))['articles']))")
-          git commit -m "feed: update articles ($COUNT total) $(date -u +%Y-%m-%d)"
+          COUNT=$(python -c "import json;print(json.load(open('data/index.json'))['count'])")
+          git commit -m "feed: update library ($COUNT articles) $(date -u +%Y-%m-%d)"
           git push

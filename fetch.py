@@ -20,7 +20,13 @@ import requests
 import trafilatura
 from bs4 import BeautifulSoup
 
-DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "articles.json")
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+INDEX = os.path.join(DATA_DIR, "index.json")
+SHARD_DIR = os.path.join(DATA_DIR, "s")
+SHARD_BYTES = 350 * 1024      # 单片正文体积上限，留足余量在 GitHub 1MB 限制内
+META_KEYS = ("id", "title", "source", "source_url", "url", "authors", "published",
+             "license", "license_url", "topic", "cefr", "fkgl", "fre", "words",
+             "excerpt", "coverage", "cet6_ratio", "ielts_ratio", "exam_tags")
 LEX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lexicon.json")
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -131,7 +137,8 @@ def is_political(title, text):
 BOILER = re.compile(
     r"^(read more|related|also read|sign up|subscribe|share this|follow us|"
     r"this (article|story|post) (was|first) |image credits?|photo(graph)? (by|credit)|"
-    r"disclosure|the views expressed|edited by|translated by|click here)",
+    r"disclosure|the views expressed|edited by|translated by|click here|"
+    r"to view this video|please enable javascript|upgrading to a web browser)",
     re.I)
 
 
@@ -459,11 +466,56 @@ def crawl_links():
     return out
 
 
+def load_library():
+    """从 index.json + 分片重组出完整库（流水线的状态来源）"""
+    if not os.path.exists(INDEX):
+        return {"articles": [], "links": []}
+    idx = json.load(open(INDEX, encoding="utf-8"))
+    arts = []
+    for sh in idx.get("shards", []):
+        fp = os.path.join(DATA_DIR, sh["file"])
+        if os.path.exists(fp):
+            arts += json.load(open(fp, encoding="utf-8"))["articles"]
+    return {"articles": arts, "links": idx.get("links", [])}
+
+
+def emit(articles, links):
+    """写出 index.json（元数据，约百 KB）+ data/s/N.json（正文分片，每片 <350KB）
+    单文件压在 GitHub contents API 的 1MB 返回上限以内，前端按需只拉一片。"""
+    os.makedirs(SHARD_DIR, exist_ok=True)
+    for f in os.listdir(SHARD_DIR):
+        if f.endswith(".json"):
+            os.remove(os.path.join(SHARD_DIR, f))
+
+    arts = sorted(articles, key=lambda a: a["id"])
+    chunks, cur, size = [], [], 0
+    for a in arts:
+        n = len(json.dumps(a, ensure_ascii=False).encode())
+        if cur and size + n > SHARD_BYTES:
+            chunks.append(cur); cur, size = [], 0
+        cur.append(a); size += n
+    if cur:
+        chunks.append(cur)
+
+    shards = []
+    for i, ch in enumerate(chunks):
+        rel = f"s/{i}.json"
+        with open(os.path.join(DATA_DIR, rel), "w", encoding="utf-8") as f:
+            json.dump({"articles": ch}, f, ensure_ascii=False, separators=(",", ":"))
+        shards.append({"file": rel, "count": len(ch), "ids": [a["id"] for a in ch]})
+
+    meta = [{k: a.get(k) for k in META_KEYS if k in a} for a in arts]
+    idx = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+           "count": len(arts), "shard_bytes": SHARD_BYTES,
+           "shards": shards, "articles": meta, "links": links}
+    with open(INDEX, "w", encoding="utf-8") as f:
+        json.dump(idx, f, ensure_ascii=False, separators=(",", ":"))
+    return os.path.getsize(INDEX), sum(os.path.getsize(os.path.join(DATA_DIR, s["file"])) for s in shards)
+
+
 def main():
     lex = Lexicon(LEX)
-    old = {"articles": [], "links": []}
-    if os.path.exists(DATA):
-        old = json.load(open(DATA, encoding="utf-8"))
+    old = load_library()
 
     # 老库也过一遍政治过滤和作者清洗，保证规则一改全库自洽
     kept, dropped = [], 0
@@ -499,18 +551,14 @@ def main():
     merged = merged[:MAX_ARTICLES]
 
     links = crawl_links()
-    payload = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-               "articles": merged, "links": links}
-    os.makedirs(os.path.dirname(DATA), exist_ok=True)
-    with open(DATA, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+    idx_kb, shard_kb = emit(merged, links)
 
     from collections import Counter
     print(f"\nnew {len(new)} | total {len(merged)} | links {len(links)}")
     print("sources:", dict(Counter(a["source"] for a in merged)))
     print("topics:", dict(Counter(a["topic"] for a in merged)))
     print("cefr:", dict(Counter(a["cefr"] for a in merged)))
-    print("size KB:", round(os.path.getsize(DATA) / 1024))
+    print(f"index {round(idx_kb/1024)}KB | shards {round(shard_kb/1024)}KB")
 
 
 if __name__ == "__main__":

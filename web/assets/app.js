@@ -75,9 +75,13 @@
   /* ---------------- 数据 ----------------
      文章库由 GitHub Actions 每天抓取后提交到 Johns18104/VocabCross。
      读取走 api.github.com（境内可达），不走 raw.githubusercontent.com（被墙）。
-     本地缓存先渲染，远端回来再刷新，断网也能读昨天缓存的。 */
-  const FEED_API = "https://api.github.com/repos/Johns18104/VocabCross/contents/data/articles.json?ref=main";
-  const DB_CACHE = "vc_db";
+     本地缓存先渲染，远端回来再刷新，断网也能读昨天缓存的。
+    库分两层：index.json（元数据，约 100KB，首页只靠它渲染）+ data/s/N.json（正文分片）。
+    单文件因此永远压在 GitHub contents API 的 1MB 返回上限之内，首页也不必再拉整库。 */
+  const REPO = "https://api.github.com/repos/Johns18104/VocabCross/contents/";
+  const DB_CACHE = "vc_idx";
+  const SHARD_CACHE = "vc_sh_";
+  const shardMem = {};
 
   function b64utf8(b64) {
     const bin = atob(String(b64).replace(/\s/g, ""));
@@ -86,38 +90,66 @@
     return new TextDecoder("utf-8").decode(bytes);
   }
 
-  function useDB(d) {
+  function useIndex(d) {
     if (!d || !d.articles || !d.articles.length) return false;
     DB = d;
     route();
     return true;
   }
 
-  async function loadArticles() {
-    let cached = null;
-    try { cached = JSON.parse(localStorage.getItem(DB_CACHE) || "null"); } catch (e) {}
-    useDB(cached);
-
+  async function getJSON(rel, cacheKey) {
+    const bust = rel + (rel.includes("?") ? "&" : "?") + "t=" + Math.floor(Date.now() / 3e5);
     try {
-      const r = await fetch(FEED_API, { headers: { Accept: "application/vnd.github+json" }, cache: "no-store" });
+      const r = await fetch(REPO + bust, { headers: { Accept: "application/vnd.github+json" } });
       if (r.ok) {
         const j = await r.json();
-        const data = JSON.parse(b64utf8(j.content));
-        if (useDB(data)) {
-          try { localStorage.setItem(DB_CACHE, JSON.stringify(data)); } catch (e) {}
-          return;
+        if (j.content) {
+          const txt = b64utf8(j.content);
+          if (cacheKey) { try { localStorage.setItem(cacheKey, txt); } catch (e) {} }
+          return JSON.parse(txt);
         }
       }
     } catch (e) {}
-
-    if (!DB.articles.length) {
-      try {
-        const r = await fetch("data/articles.json");
-        if (r.ok) useDB(await r.json());
-      } catch (e) {}
-    }
+    try {
+      const r = await fetch(rel.split("?")[0] + "?v=" + Date.now());
+      if (r.ok) return await r.json();
+    } catch (e) {}
+    return null;
   }
-  loadArticles();
+
+  async function loadIndex() {
+    try { useIndex(JSON.parse(localStorage.getItem(DB_CACHE) || "null")); } catch (e) {}
+    const d = await getJSON("data/index.json", DB_CACHE);
+    if (d) useIndex(d);
+  }
+
+  /* 正文按分片懒加载：打开某篇时才拉它所在的那一片，读完缓存在内存 + localStorage */
+  async function ensureBody(a) {
+    if (!a || a.body || a._tried) return a;
+    const sh = (DB.shards || []).find((s) => s.ids.includes(a.id));
+    if (!sh) { a._tried = true; return a; }
+    const key = SHARD_CACHE + sh.file;
+    let pack = shardMem[sh.file];
+    if (!pack) {
+      try { pack = JSON.parse(localStorage.getItem(key) || "null"); } catch (e) {}
+      if (pack) shardMem[sh.file] = pack;
+    }
+    if (!pack) {
+      pack = await getJSON("data/" + sh.file + "?ref=main", key);
+      if (pack) shardMem[sh.file] = pack;
+    }
+    const full = pack && (pack.articles || []).find((x) => x.id === a.id);
+    if (full) Object.assign(a, full);
+    else a._tried = true;
+    return a;
+  }
+
+  function dropShardCaches() {
+    try {
+      Object.keys(localStorage).filter((k) => k.indexOf(SHARD_CACHE) === 0).forEach((k) => localStorage.removeItem(k));
+    } catch (e) {}
+  }
+  loadIndex();
 
   /* ---------------- 路由 ---------------- */
   function route() {
@@ -288,6 +320,12 @@
   function viewReader(id) {
     const a = DB.articles.find((x) => x.id === id);
     if (!a) { location.hash = "/"; return; }
+    if (!a.body) {
+      document.body.innerHTML = `${navBar("")}<div class="reader"><div class="sub" style="padding:60px 0">正在载入正文…</div></div>`;
+      ensureBody(a).then(() => (a.body ? viewReader(id) : (document.body.innerHTML =
+        `${navBar("")}<div class="reader"><div class="sub" style="padding:60px 0">正文载入失败，请检查网络后刷新。</div></div>`)));
+      return;
+    }
     readArticle = a; readStart = now(); lookedUp = 0;
     const hls = HL[id] || [];
     document.body.innerHTML = `${navBar("")}
