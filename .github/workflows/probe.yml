@@ -1,0 +1,44 @@
+name: probe
+
+# 只在需要的时候手动跑一次：确认「从 GitHub 的出网口，各家 API 到底通不通」。
+# 结果推到 probe 分支，不污染 main。
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/probe.yml"
+      - "tools/probe.py"
+
+permissions:
+  contents: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Probe providers
+        env:
+          LLM_POOL: ${{ secrets.LLM_POOL }}
+        run: |
+          set +e
+          python tools/probe.py > probe_result.json 2> probe_err.txt
+          echo "--- stdout ---"; cat probe_result.json
+          echo "--- stderr ---"; cat probe_err.txt
+          exit 0
+
+      - name: Publish to probe branch
+        run: |
+          git config user.name  "vocabcross-bot"
+          git config user.email "vocabcross-bot@users.noreply.github.com"
+          git add -f probe_result.json
+          git commit -m "probe: $(date -u +%Y-%m-%dT%H:%M:%SZ)" || exit 0
+          git push -f origin HEAD:probe
