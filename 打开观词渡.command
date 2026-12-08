@@ -19,6 +19,8 @@ if [ -f data/index.json ]; then
     mkdir -p web/data/q
     rsync -a data/q/ web/data/q/ 2>/dev/null || true
   fi
+  # 顺手重打一份 file:// 用的数据包（双击 index.html 时读它，见 tools/make_local.py）
+  python3 tools/make_local.py >/dev/null 2>&1 || true
 fi
 
 PORT=8799

@@ -39,6 +39,26 @@
   let seen = load("seen", {});          // 查词次数统计 {date:{n,words}}
   let DICT = null, dictLoading = null;
 
+  /* ---------------- 本地数据包 ----------------
+     双击 index.html（file://）时，浏览器不允许 fetch 同目录的数据文件，词典、正文、
+     题库一个都读不到。而 <script> 不受这个限制，所以 tools/make_local.py 把库打成
+     web/data/local.js。只在 file:// 下加载，走 http 时根本不会去请求这个 4.8MB 的文件。 */
+  let VCLOCAL = null;
+  const localReady = (() => {
+    if (location.protocol !== "file:") return Promise.resolve(null);
+    return new Promise((res) => {
+      const s = document.createElement("script");
+      s.src = "data/local.js";
+      s.onload = () => { VCLOCAL = window.__VC_LOCAL || null; res(VCLOCAL); };
+      s.onerror = () => res(null);
+      document.head.appendChild(s);
+    });
+  })();
+  const localFile = (rel) => {
+    const k = String(rel).split("?")[0];
+    return VCLOCAL && VCLOCAL.files && VCLOCAL.files[k] ? VCLOCAL.files[k] : null;
+  };
+
   const persistTimer = {};
   const push = (k, v) => { clearTimeout(persistTimer[k]); persistTimer[k] = setTimeout(() => save(k, v), 180); };
 
@@ -46,7 +66,9 @@
   function loadDict() {
     if (DICT) return Promise.resolve(DICT);
     if (dictLoading) return dictLoading;
-    dictLoading = fetch("data/dict.json").then((r) => r.json()).then((d) => { DICT = d; return d; })
+    dictLoading = localReady
+      .then((L) => (L && L.files && L.files["data/dict.json"]) || fetch("data/dict.json").then((r) => r.json()))
+      .then((d) => { DICT = d; return d; })
       .catch(() => { DICT = {}; return DICT; });
     return dictLoading;
   }
@@ -136,6 +158,10 @@
       if (cacheKey && d) { try { localStorage.setItem(cacheKey, JSON.stringify(d)); } catch (e) {} }
       return d;
     };
+    // file:// 打开时走本地数据包：一次拿全，不发请求（也发不出去）
+    await localReady;
+    const local = localFile(path);
+    if (local) return keep(local);
     // 第一轮：CDN 与 API 同时发，先到先用。API 慢但一定有，CDN 快但可能还没同步。
     try {
       return keep(await Promise.any([timed(MIRROR[0] + path, 9000).then(asJSON), viaApi(path, 20000)]));
@@ -175,7 +201,14 @@
   async function loadIndex() {
     try { applyIndex(JSON.parse(localStorage.getItem(DB_CACHE) || "null")); } catch (e) {}
 
-    const paint = timed(MIRROR[0] + "data/index.json", 9000).then(asJSON).then((d) => ({ src: "cdn", d })).catch(() => null);
+    /* file:// 打开时用本地包里的索引直接画：它和同目录那几个 JSON 是同一版，路径一定对得上。
+       CDN 那份反而可能更旧，不能拿它盖掉（这正是「正文闪一下又没了」的上游原因）。
+       本地包在的时候也不去问 CDN 了，只问 API/raw，有更新的才换。 */
+    await localReady;
+    const seed = VCLOCAL && VCLOCAL.idx;
+    if (seed && applyIndex(seed)) route();
+
+    const paint = seed ? null : timed(MIRROR[0] + "data/index.json", 9000).then(asJSON).then((d) => ({ src: "cdn", d })).catch(() => null);
     const auth = viaApi("data/index.json", 20000).then((d) => ({ src: "api", d })).catch(() => null);
     const raw = viaRaw("data/index.json", 12000).then((d) => ({ src: "raw", d })).catch(() => null);
     const ok = (p) => p.then((v) => { if (!v) throw new Error("none"); return v; });
@@ -184,16 +217,18 @@
        拿它去请求分片必然 404（而且要把三条链路的超时全等完）。API 那份是权威的，
        它先到就直接用它、不再校准——实测境内它常常比 CDN 还快。 */
     let first = null;
-    try { first = await Promise.any([ok(paint), ok(auth), ok(raw)]); } catch (e) {}
-    if (first && applyIndex(first.d)) route();
-    if (first && first.src !== "cdn") {
-      try { localStorage.setItem(DB_CACHE, JSON.stringify(first.d)); } catch (e) {}
-      return;
+    if (!seed) {
+      try { first = await Promise.any([ok(paint), ok(auth), ok(raw)]); } catch (e) {}
+      if (first && applyIndex(first.d)) route();
+      if (first && first.src !== "cdn") {
+        try { localStorage.setItem(DB_CACHE, JSON.stringify(first.d)); } catch (e) {}
+        return;
+      }
     }
 
-    const good = await auth;
+    const good = await (seed ? auth.then((v) => v || raw) : auth);
     if (good && shardPaths(good.d)) {
-      const changed = first ? shardPaths(good.d) !== shardPaths(first.d) : false;
+      const changed = seed ? shardPaths(good.d) !== shardPaths(seed) : (first ? shardPaths(good.d) !== shardPaths(first.d) : false);
       if (applyIndex(good.d) && changed) route();   // 分片路径变了才重画，否则不打扰阅读
       try { localStorage.setItem(DB_CACHE, JSON.stringify(good.d)); } catch (e) {}
     } else if (!DB.articles.length) {
