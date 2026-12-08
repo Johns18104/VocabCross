@@ -250,14 +250,21 @@
     if (!full && !a._apiTried) {
       a._apiTried = true;
       /* 索引旧了：CDN 那份指着的是上一版分片（同一个文件里装的已经不是这批文章，或者干脆 404）。
-         先问一次权威索引——路径变了就换库重画，省得在旧路径上把三条链路都等一遍。 */
-      const freshIdx = await viaApi("data/index.json", 20000).catch(() => null)
-        || await viaRaw("data/index.json", 12000).catch(() => null);
-      const nowSh = freshIdx && (freshIdx.shards || []).find((s) => s.ids.includes(a.id));
-      if (nowSh && nowSh.file !== sh.file && applyIndex(freshIdx)) {
-        try { localStorage.setItem(DB_CACHE, JSON.stringify(freshIdx)); } catch (e) {}
-        route();
-        return a;
+         先问一次索引——路径变了就换库重画，省得在旧路径上把三条链路都等一遍。
+         顺序是「同目录副本 → API → raw」：副本跟页面是同一版，一读就到，而且和页面同源，
+         经本地服务打开时连限额都不吃；api.github.com 那边匿名只有每小时 60 次。 */
+      for (const ask of [() => timed("data/index.json?v=" + Date.now(), 8000).then(asJSON),
+                         () => viaApi("data/index.json", 12000),
+                         () => viaRaw("data/index.json", 10000)]) {
+        let freshIdx = null;
+        try { freshIdx = await ask(); } catch (e) { continue; }
+        const nowSh = freshIdx && (freshIdx.shards || []).find((s) => s.ids.includes(a.id));
+        if (nowSh && nowSh.file !== sh.file && applyIndex(freshIdx)) {
+          try { localStorage.setItem(DB_CACHE, JSON.stringify(freshIdx)); } catch (e) {}
+          route();
+          return a;
+        }
+        if (nowSh) break;              // 别的源路径也一样，说明索引没旧，问题在这一片本身
       }
       const fresh = await refetchShard(sh.file, key);
       if (fresh) {
