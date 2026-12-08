@@ -7,6 +7,20 @@
 set -e
 cd "$(dirname "$0")"
 
+# 先把仓库里的库同步到 web/data（前端读的是这份副本）。web/data/{index.json,s,q}
+# 不进仓库，只在本机，所以不这么做的话，隔几天就该在页面上看到旧库了。
+if [ -f data/index.json ]; then
+  cp data/index.json web/data/index.json 2>/dev/null || true
+  if [ -d data/s ]; then
+    mkdir -p web/data/s
+    rsync -a --delete data/s/ web/data/s/ 2>/dev/null || true
+  fi
+  if [ -d data/q ]; then
+    mkdir -p web/data/q
+    rsync -a data/q/ web/data/q/ 2>/dev/null || true
+  fi
+fi
+
 PORT=8799
 URL="http://127.0.0.1:$PORT/web/index.html"
 
