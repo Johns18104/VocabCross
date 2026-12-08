@@ -86,6 +86,13 @@ html[data-theme="dark"] .chip.warn{background:#3a2a1b;color:#d39a63}
 .rhead .meta{gap:10px}
 .rtools{display:flex;gap:6px;align-items:center;margin-top:16px;flex-wrap:wrap}
 article p{font-family:var(--serif);font-size:var(--fs);line-height:var(--lh);margin:0 0 1.15em;letter-spacing:.05px;color:var(--ink)}
+/* 正文分片还没下来时的占位：把版式先撑起来，读者不会觉得点空了 */
+.skeleton{padding-top:4px}
+.sk{height:1em;border-radius:4px;margin:0 0 .55em;background:linear-gradient(90deg,var(--muted) 25%,color-mix(in srgb,var(--muted) 55%,var(--line)) 37%,var(--muted) 63%);background-size:400% 100%;animation:sk 1.4s ease-in-out infinite}
+.sk:nth-child(2){height:1em;margin-bottom:1.35em}
+.sk-note{font-size:12.5px;color:var(--ink3);margin-top:18px}
+@keyframes sk{0%{background-position:100% 0}100%{background-position:0 0}}
+@media (prefers-reduced-motion:reduce){.sk{animation:none}}
 article p:first-letter{}
 .hl{border-radius:2px;padding:1px 0;cursor:pointer}
 .hl.y{background:var(--hl-y)} .hl.g{background:var(--hl-g)} .hl.b{background:var(--hl-b)} .hl.p{background:var(--hl-p)}

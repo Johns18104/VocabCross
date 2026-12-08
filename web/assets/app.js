@@ -77,13 +77,20 @@
 
   /* ---------------- 数据 ----------------
      文章库由 GitHub Actions 每天抓取后提交到 Johns18104/VocabCross。
-     读取走 api.github.com（境内可达），不走 raw.githubusercontent.com（被墙）。
-     本地缓存先渲染，远端回来再刷新，断网也能读昨天缓存的。
-    库分两层：index.json（元数据，约 100KB，首页只靠它渲染）+ data/s/N.json（正文分片）。
-    单文件因此永远压在 GitHub contents API 的 1MB 返回上限之内，首页也不必再拉整库。 */
+     两条链路同时发，谁先回用谁：
+       · jsDelivr（gcore 节点）——境内实测 120KB/s，快
+       · api.github.com——境内只有 20–40KB/s，但一定拿得到最新提交
+     都挂了再退到页面同目录的 data/ 副本（file:// 直接打开时就靠它）。
+     push 之后 workflow 会 purge 一次 jsDelivr，CDN 不会停在昨天的旧库上。
+     库分两层：index.json（元数据，约 90KB，首页只靠它渲染）+ data/s/N.json
+     （正文分片，每片 90KB 左右——这个尺寸是照「打开一篇要等多久」定的）。 */
   const REPO = "https://api.github.com/repos/Johns18104/VocabCross/contents/";
-  const DB_CACHE = "vc_idx";
-  const SHARD_CACHE = "vc_sh_";
+  const MIRROR = ["https://gcore.jsdelivr.net/gh/Johns18104/VocabCross@main/",
+                  "https://fastly.jsdelivr.net/gh/Johns18104/VocabCross@main/"];
+  // 分片重新划分过一次（350KB → 96KB），同名文件里装的已经不是同一批文章，
+  // 旧的 localStorage 缓存必须作废，否则会拿着 s/0.json 的旧内容找不到 id。
+  const DB_CACHE = "vc_idx2";
+  const SHARD_CACHE = "vc_sh2_";
   const shardMem = {};
 
   function b64utf8(b64) {
@@ -100,23 +107,44 @@
     return true;
   }
 
+  /* 带超时的取文本：链路卡住时不能一直等，得让另一条顶上来 */
+  function timed(url, ms, opt) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), ms);
+    return fetch(url, Object.assign({ signal: ctl.signal }, opt || {}))
+      .then((r) => (r.ok ? r.text() : Promise.reject(new Error("HTTP " + r.status))))
+      .finally(() => clearTimeout(timer));
+  }
+
+  function asJSON(txt) {
+    try { return JSON.parse(txt); } catch (e) { throw new Error("not json"); }
+  }
+
+  function viaApi(path, ms) {
+    const bust = path + "?t=" + Math.floor(Date.now() / 3e5);
+    return timed(REPO + bust, ms, { headers: { Accept: "application/vnd.github+json" } })
+      .then((txt) => {
+        const j = JSON.parse(txt);
+        if (!j.content) throw new Error("empty");
+        return JSON.parse(b64utf8(j.content));
+      });
+  }
+
   async function getJSON(rel, cacheKey) {
-    const bust = rel + (rel.includes("?") ? "&" : "?") + "t=" + Math.floor(Date.now() / 3e5);
+    const path = rel.split("?")[0];
+    const keep = (d) => {
+      if (cacheKey && d) { try { localStorage.setItem(cacheKey, JSON.stringify(d)); } catch (e) {} }
+      return d;
+    };
+    // 第一轮：CDN 与 API 同时发，先到先用。API 慢但一定有，CDN 快但可能还没同步。
     try {
-      const r = await fetch(REPO + bust, { headers: { Accept: "application/vnd.github+json" } });
-      if (r.ok) {
-        const j = await r.json();
-        if (j.content) {
-          const txt = b64utf8(j.content);
-          if (cacheKey) { try { localStorage.setItem(cacheKey, txt); } catch (e) {} }
-          return JSON.parse(txt);
-        }
-      }
+      return keep(await Promise.any([timed(MIRROR[0] + path, 9000).then(asJSON), viaApi(path, 20000)]));
     } catch (e) {}
-    try {
-      const r = await fetch(rel.split("?")[0] + "?v=" + Date.now());
-      if (r.ok) return await r.json();
-    } catch (e) {}
+    // 第二轮：备用 CDN 节点 → 页面同目录的副本（离线也能读）
+    for (const fn of [() => timed(MIRROR[1] + path, 9000).then(asJSON),
+                      () => timed(path + "?v=" + Date.now(), 15000).then(asJSON)]) {
+      try { return keep(await fn()); } catch (e) {}
+    }
     return null;
   }
 
@@ -127,6 +155,17 @@
   }
 
   /* 正文按分片懒加载：打开某篇时才拉它所在的那一片，读完缓存在内存 + localStorage */
+  /* CDN 与 API 竞速的代价：CDN 可能还停在上一版（缓存 12 小时）。
+     索引说这篇在第 N 片、而本地/缓存的那一片里找不到它，就是碰上了这种情况——
+     直接问 API 要一次同一片，不走 CDN。 */
+  async function refetchShard(file, key) {
+    try {
+      const fresh = await viaApi("data/" + file, 20000);
+      if (key && fresh) { try { localStorage.setItem(key, JSON.stringify(fresh)); } catch (e) {} }
+      return fresh;
+    } catch (e) { return null; }
+  }
+
   async function ensureBody(a) {
     if (!a || a.body || a._tried) return a;
     const sh = (DB.shards || []).find((s) => s.ids.includes(a.id));
@@ -141,7 +180,15 @@
       pack = await getJSON("data/" + sh.file + "?ref=main", key);
       if (pack) shardMem[sh.file] = pack;
     }
-    const full = pack && (pack.articles || []).find((x) => x.id === a.id);
+    let full = pack && (pack.articles || []).find((x) => x.id === a.id);
+    if (!full && !a._apiTried) {
+      a._apiTried = true;
+      const fresh = await refetchShard(sh.file, key);
+      if (fresh) {
+        shardMem[sh.file] = fresh;
+        full = (fresh.articles || []).find((x) => x.id === a.id);
+      }
+    }
     if (full) Object.assign(a, full);
     else a._tried = true;
     return a;
@@ -422,13 +469,35 @@
     }));
   }
 
+  /* 正文没到之前，先把「这篇文章是什么」摆出来：标题、难度、来源都是索引里现成的，
+     只有段落要等分片。以前这里是一行「正在载入正文…」的白屏，等十几秒很煎熬。 */
+  function readerSkeleton(a) {
+    const rows = [92, 100, 78, 96, 100, 88, 64].map((w, i) =>
+      `<div class="sk" style="width:${w}%${i === 6 ? ";margin-bottom:0" : ""}"></div>`).join("");
+    return `${navBar("")}
+    <div class="reader">
+      <div class="rhead">
+        <h1>${esc(a.title)}</h1>
+        <div class="meta">
+          <span class="chip lvl">${a.cefr || ""}</span>
+          <span class="chip">${esc(a.topic || "")}</span>
+          <span>${a.words || 0} 词</span>
+          <span>${esc((a.authors || []).join(", ") || a.source || "")}</span>
+        </div>
+      </div>
+      <div class="skeleton">${rows}</div>
+      <div class="sk-note">正在取正文…</div>
+    </div>`;
+  }
+
   function viewReader(id) {
     const a = DB.articles.find((x) => x.id === id);
     if (!a) { location.hash = "/"; return; }
     if (!a.body) {
-      document.body.innerHTML = `${navBar("")}<div class="reader"><div class="sub" style="padding:60px 0">正在载入正文…</div></div>`;
+      document.body.innerHTML = readerSkeleton(a);
+      bindChrome();
       ensureBody(a).then(() => (a.body ? viewReader(id) : (document.body.innerHTML =
-        `${navBar("")}<div class="reader"><div class="sub" style="padding:60px 0">正文载入失败，请检查网络后刷新。</div></div>`)));
+        `${navBar("")}<div class="reader"><div class="sub" style="padding:60px 0">正文没取到。网络可能断了，刷新一次试试。</div></div>`)));
       return;
     }
     readArticle = a; readStart = now(); lookedUp = 0;
@@ -505,7 +574,18 @@
     }
     const idx = DB.qidx;
     if (!idx || !idx.shards) return null;
-    const sh = idx.shards.find((s) => s.ids.includes(a.id));
+    let sh = idx.shards.find((s) => s.ids.includes(a.id));
+    if (!sh && !DB._qidxTried) {       // 题库索引可能还是 CDN 的旧版
+      DB._qidxTried = true;
+      try {
+        const fresh = await viaApi("data/q/index.json", 20000);
+        if (fresh && fresh.shards) {
+          DB.qidx = fresh;
+          try { localStorage.setItem(QIDX_KEY, JSON.stringify(fresh)); } catch (e) {}
+          sh = fresh.shards.find((s) => s.ids.includes(a.id));
+        }
+      } catch (e) {}
+    }
     if (!sh) return null;
     const key = QSH_KEY + sh.file;
     let pack = quizMem[sh.file];
@@ -513,7 +593,13 @@
     if (!pack) pack = await getJSON("data/" + sh.file + "?ref=main", key);
     if (!pack) return null;
     quizMem[sh.file] = pack;
-    return (pack.items || []).find((x) => x.a === a.id) || null;
+    let hit = (pack.items || []).find((x) => x.a === a.id);
+    if (!hit && !a._qTried) {          // 同 ensureBody：CDN 可能还是旧的一片
+      a._qTried = true;
+      const fresh = await refetchShard(sh.file, key);
+      if (fresh) { quizMem[sh.file] = fresh; hit = (fresh.items || []).find((x) => x.a === a.id); }
+    }
+    return hit || null;
   }
 
   /* 运行时出题：题库里还没有这篇时，用免密钥的免费模型现场生成一套。

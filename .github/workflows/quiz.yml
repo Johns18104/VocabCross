@@ -65,3 +65,9 @@ jobs:
             sleep 4
           done
           echo "push failed after retries"; exit 1
+
+      # 前端会走 jsDelivr（境内比 api.github.com 快 5 倍以上），但它在分支上是
+      # 12 小时缓存。不主动清，同学第二天看到的还是昨天的库。
+      - name: Purge jsDelivr cache
+        continue-on-error: true
+        run: bash tools/purge_cdn.sh

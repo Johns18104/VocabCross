@@ -23,7 +23,10 @@ from bs4 import BeautifulSoup
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 INDEX = os.path.join(DATA_DIR, "index.json")
 SHARD_DIR = os.path.join(DATA_DIR, "s")
-SHARD_BYTES = 350 * 1024      # 单片正文体积上限，留足余量在 GitHub 1MB 限制内
+# 单片正文体积上限。这个数直接决定「打开一篇文章等多久」：
+# 前端按分片整包下载，境内到 api.github.com 实测只有 20–40KB/s，
+# 350KB 一片要等十几秒。压到 96KB 后同样带宽下约 3 秒，走 CDN 不到 1 秒。
+SHARD_BYTES = 96 * 1024
 META_KEYS = ("id", "title", "source", "source_url", "url", "authors", "published",
              "license", "license_url", "topic", "cefr", "fkgl", "fre", "words",
              "excerpt", "coverage", "cet6_ratio", "ielts_ratio", "exam_tags")
