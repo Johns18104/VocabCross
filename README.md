@@ -4,12 +4,28 @@
 
 ```
 vocabcross/
-├── fetch.py              抓取与难度标注
+├── fetch.py              抓取、过滤、难度标注
+├── gen_quiz.py           读后自测题库生成（LLM）
 ├── lexicon.json          ECDICT 提取的考试词表
-├── data/articles.json    产出（定时任务自动提交）
+├── data/index.json       文章元数据（首页只读这个）
+├── data/s/N.json         正文分片，每片 <350KB
+├── data/q/               ��库分片 + 索引
 ├── web/                  前端，发布到 WorkBuddy 云的目录
-└── .github/workflows/   每天 07:00 自动抓取
+└── .github/workflows/    每天 07:00 抓取 + 对新增文章出题
 ```
+
+单文件一律压在 GitHub contents API 的 1MB 返回上限以内，所以文章库拆成
+「元数据 + 正文分片」，前端按需懒加载。
+
+## 出题需要配一个 key
+
+`gen_quiz.py` 走 OpenAI 兼容协议，默认智谱 GLM-4-Flash（免费）。在仓库
+Settings → Secrets and variables → Actions 里加：
+
+- Secret `LLM_KEY`：你的 API key（不配就一直跳过出题，抓取不受影响）
+- 可选 Variable `LLM_BASE` / `LLM_MODEL`：换别的兼容服务（Groq、DeepSeek、Ollama）
+
+题目一次生成、全用户共享，运行时零调用成本。
 
 `tools/` 里是建库时用过的一次性脚本，留档备查，不参与日常流程。
 

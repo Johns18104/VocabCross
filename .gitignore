@@ -6,3 +6,4 @@ __pycache__/
 .env.local
 web/data/index.json
 web/data/s/
+web/data/q/

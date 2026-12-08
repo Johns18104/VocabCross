@@ -353,6 +353,7 @@
         By ${esc((a.authors || []).join(", ") || a.source)} · 原载 <a href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.source)}</a>
         · 许可 ${esc(a.license)} · 正文未作改动${a.excerpt ? "（节选，全文见原文链接）" : ""}
       </div>
+      <section class="quiz" id="quizbox"></section>
     </div>
     <div class="selbar" id="selbar">
       <button data-c="y"><span class="dot" style="background:var(--hl-y)"></span></button>
@@ -370,10 +371,134 @@
 
     a.body.forEach((p, i) => renderPara(a, i));
     bindReaderEvents(a, hls);
+    mountQuiz(a);
 
     loadDict().then(() => {
       if (S.vhit) a.body.forEach((p, i) => renderPara(a, i));
     });
+  }
+
+  /* ---------------- 读后自测 ----------------
+     题目由 Actions 预生成、全用户共享（同一篇文章所有人看到同一套题），
+     按需拉分片，运行时零 LLM 调用。 */
+  const QIDX_KEY = "vc_qidx", QSH_KEY = "vc_q_";
+  const quizMem = {};
+  const QTYPE = { detail: "细节", vocab: "词义", main: "主旨", infer: "推断", ref: "指代" };
+  const normTxt = (s) => String(s || "").replace(/[’‘]/g, "'").replace(/[“”]/g, '"').replace(/\s+/g, " ").trim().toLowerCase();
+
+  async function quizOf(a) {
+    if (!DB.qidx) {
+      try { DB.qidx = JSON.parse(localStorage.getItem(QIDX_KEY) || "null"); } catch (e) {}
+      if (!DB.qidx) DB.qidx = await getJSON("data/q/index.json", QIDX_KEY);
+    }
+    const idx = DB.qidx;
+    if (!idx || !idx.shards) return null;
+    const sh = idx.shards.find((s) => s.ids.includes(a.id));
+    if (!sh) return null;
+    const key = QSH_KEY + sh.file;
+    let pack = quizMem[sh.file];
+    if (!pack) { try { pack = JSON.parse(localStorage.getItem(key) || "null"); } catch (e) {} }
+    if (!pack) pack = await getJSON("data/" + sh.file + "?ref=main", key);
+    if (!pack) return null;
+    quizMem[sh.file] = pack;
+    return (pack.items || []).find((x) => x.a === a.id) || null;
+  }
+
+  function mountQuiz(a) {
+    const box = $("#quizbox");
+    if (!box) return;
+    box.innerHTML = `<div class="qh"><b>读后自测</b><span>针对这篇出的 5 道题，只验读懂没有，不对应任何真题</span></div>
+      <button class="ghost" id="quizStart">开始</button>`;
+    $("#quizStart").onclick = async () => {
+      box.innerHTML = `<div class="qh"><b>读后自测</b><span>载入题目…</span></div>`;
+      const q = await quizOf(a);
+      if (!q) {
+        box.innerHTML = `<div class="qh"><b>读后自测</b><span>这篇暂无题目，等题库下次更新</span></div>`;
+        return;
+      }
+      renderQuiz(box, a, q);
+    };
+  }
+
+  function renderQuiz(box, a, q) {
+    const keys = Object.keys(q.sets || {});
+    if (!keys.length) return;
+    let cur = keys.includes(S.purpose) ? S.purpose : keys[0];
+    const draw = () => {
+      const set = q.sets[cur];
+      const items = set.items || [];
+      const picks = items.map(() => -1);
+      box.innerHTML = `
+        <div class="qh"><b>读后自测</b>
+          <span>${esc(set.label || "")} · ${items.length} 题</span>
+          ${keys.length > 1 ? `<span style="margin-left:auto;display:flex;gap:6px">${keys.map((k) =>
+            `<button class="ghost" data-set="${k}" style="font-size:12px;padding:2px 8px;${k === cur ? "border-color:var(--accent);color:var(--accent)" : ""}">${esc(q.sets[k].label || k)}</button>`).join("")}</span>` : ""}
+        </div>
+        ${items.map((it, i) => `<div class="q" data-i="${i}">
+            <div class="qs"><span class="qi">${i + 1}.</span><span>${esc(it.stem)}</span><span class="qtag">${QTYPE[it.type] || "理解"}</span></div>
+            ${it.options.map((o, k) => `<button class="opt" data-i="${i}" data-k="${k}">${"ABCD"[k]}. ${esc(o)}</button>`).join("")}
+            <div class="exp">${esc(it.explain)}<br><span class="ev" data-i="${i}">看原文依据</span></div>
+          </div>`).join("")}
+        <button class="ghost" id="quizSubmit">提交答案</button>`;
+
+      box.querySelectorAll("[data-set]").forEach((b) => (b.onclick = () => { cur = b.dataset.set; draw(); }));
+      box.querySelectorAll(".opt").forEach((b) => (b.onclick = () => {
+        if (b.disabled) return;
+        const i = +b.dataset.i;
+        picks[i] = +b.dataset.k;
+        box.querySelectorAll(`.opt[data-i="${i}"]`).forEach((x) => x.classList.remove("pick"));
+        b.classList.add("pick");
+      }));
+      box.querySelectorAll(".ev").forEach((b) => (b.onclick = () => jumpToEvidence(items[+b.dataset.i].evidence)));
+
+      $("#quizSubmit").onclick = () => {
+        if (picks.includes(-1)) { toast("还有题没选"); return; }
+        let ok = 0;
+        const byType = {};
+        items.forEach((it, i) => {
+          const right = picks[i] === it.answer;
+          if (right) ok++;
+          byType[it.type] = byType[it.type] || { n: 0, ok: 0 };
+          byType[it.type].n++;
+          if (right) byType[it.type].ok++;
+          box.querySelector(`.q[data-i="${i}"]`).classList.add("done");
+          box.querySelectorAll(`.opt[data-i="${i}"]`).forEach((b) => {
+            const k = +b.dataset.k;
+            b.disabled = true;
+            b.classList.remove("pick");
+            if (k === it.answer) b.classList.add("good");
+            else if (k === picks[i]) b.classList.add("bad");
+          });
+        });
+        const weak = Object.keys(byType).filter((t) => byType[t].ok < byType[t].n)
+          .map((t) => `${QTYPE[t] || t} ${byType[t].ok}/${byType[t].n}`).join("、");
+        const sum = document.createElement("div");
+        sum.className = "qsum";
+        sum.innerHTML = `答对 <b>${ok} / ${items.length}</b>${weak ? ` · 失分在 ${esc(weak)}` : " · 全对"}`;
+        $("#quizSubmit").replaceWith(sum);
+        const L = LOG[today()] || (LOG[today()] = { words: 0, ms: 0, arts: 0, new: 0 });
+        L.quiz = L.quiz || { n: 0, ok: 0 };
+        L.quiz.n += items.length;
+        L.quiz.ok += ok;
+        save("log", LOG);
+      };
+    };
+    draw();
+  }
+
+  /* 跳到原文里那句依据并闪一下 */
+  function jumpToEvidence(ev) {
+    const t = normTxt(ev).slice(0, 90);
+    if (!readArticle || !t) return;
+    const i = readArticle.body.findIndex((p) => normTxt(p).includes(t));
+    if (i < 0) { toast("原文里没找到这句"); return; }
+    const p = $(`#art p[data-i="${i}"]`);
+    if (!p) return;
+    p.scrollIntoView({ behavior: "smooth", block: "center" });
+    const old = p.style.background;
+    p.style.transition = "background .4s";
+    p.style.background = "var(--vhit)";
+    setTimeout(() => { p.style.background = old; }, 2200);
   }
 
   function renderPara(a, i) {

@@ -9,7 +9,7 @@ on:
       budget:
         description: "本次最多新增篇数"
         required: false
-        default: "40"
+        default: "15"
   # 手动触发用：改一下脚本/配置并 push 就会跑一次
   # 机器人只提交 data/，不在下面的路径里，所以不会自触发循环
   push:
@@ -46,14 +46,24 @@ jobs:
 
       - name: Fetch articles
         env:
-          MAX_NEW_PER_RUN: ${{ github.event.inputs.budget || '40' }}
+          MAX_NEW_PER_RUN: ${{ github.event.inputs.budget || '15' }}
+          KEEP_DAYS: "60"
         run: python fetch.py
+
+      # 新增文章出题：一次生成、全用户共享。没配 LLM_KEY 时脚本自己跳过，不会让任务失败
+      - name: Generate quiz
+        env:
+          LLM_KEY: ${{ secrets.LLM_KEY }}
+          LLM_BASE: ${{ vars.LLM_BASE || 'https://open.bigmodel.cn/api/paas/v4' }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || 'glm-4-flash' }}
+          QUIZ_LIMIT: "20"
+        run: python gen_quiz.py
 
       - name: Commit if changed
         run: |
           git config user.name  "vocabcross-bot"
           git config user.email "vocabcross-bot@users.noreply.github.com"
-          git add data/index.json data/s
+          git add data/index.json data/s data/q
           if git diff --staged --quiet; then
             echo "no change"
             exit 0

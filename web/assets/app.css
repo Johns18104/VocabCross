@@ -146,3 +146,25 @@ article p:first-letter{}
   .acard .num{display:none}
   .tbl .ctx{display:none}
 }
+
+/* 读后自测 */
+.quiz{margin-top:28px;border:1px solid var(--line);border-radius:var(--radius);background:var(--card);padding:20px 22px}
+.quiz .qh{display:flex;align-items:baseline;gap:10px;margin-bottom:14px}
+.quiz .qh b{font-size:15px;font-weight:600}
+.quiz .qh span{font-size:12.5px;color:var(--ink3)}
+.q{margin:0 0 18px}
+.q .qs{font-size:14.5px;line-height:1.6;margin-bottom:9px;display:flex;gap:8px}
+.q .qi{color:var(--ink3);font-variant-numeric:tabular-nums;flex:none}
+.q .qtag{flex:none;font-size:11px;color:var(--ink3);border:1px solid var(--line);border-radius:5px;padding:1px 6px;height:19px;line-height:17px}
+.opt{display:block;width:100%;text-align:left;padding:8px 12px;margin:5px 0;border:1px solid var(--line);
+     border-radius:8px;background:transparent;color:var(--ink);font-size:14px;line-height:1.5;cursor:pointer;transition:.12s}
+.opt:hover{border-color:var(--accent);background:var(--accent-soft)}
+.opt.pick{border-color:var(--accent);background:var(--accent-soft)}
+.opt.good{border-color:var(--accent);background:var(--accent-soft);font-weight:600}
+.opt.bad{border-color:#c4675c;background:rgba(196,103,92,.1)}
+.opt[disabled]{cursor:default}
+.q .exp{display:none;margin-top:8px;padding:10px 12px;background:var(--muted);border-radius:8px;font-size:13px;line-height:1.7;color:var(--ink2)}
+.q.done .exp{display:block}
+.q .ev{display:inline-block;margin-top:6px;font-size:12px;color:var(--accent);cursor:pointer;border-bottom:1px dashed var(--accent)}
+.qsum{font-size:13.5px;color:var(--ink2);margin:2px 0 14px}
+.qsum b{color:var(--accent)}

@@ -32,8 +32,9 @@ LEX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lexicon.json")
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 
-MAX_ARTICLES = int(os.environ.get("MAX_ARTICLES", "400"))   # 库容量上限，超出丢最旧的
-MAX_NEW_PER_RUN = int(os.environ.get("MAX_NEW_PER_RUN", "40"))  # 单次最多新增篇数
+MAX_ARTICLES = int(os.environ.get("MAX_ARTICLES", "1200"))  # 库容量硬上限（索引须 <1MB）
+KEEP_DAYS = int(os.environ.get("KEEP_DAYS", "60"))          # 滚动保留天数
+MAX_NEW_PER_RUN = int(os.environ.get("MAX_NEW_PER_RUN", "15"))  # 单次最多新增篇数
 EXCERPT_TARGET = 1100       # 可节选源的目标词数上限
 
 SOURCES = {
@@ -160,7 +161,8 @@ BOILER = re.compile(
     r"^(read more|related|also read|sign up|subscribe|share this|follow us|"
     r"this (article|story|post) (was|first) |image credits?|photo(graph)? (by|credit)|"
     r"disclosure|the views expressed|edited by|translated by|click here|"
-    r"to view this video|please enable javascript|upgrading to a web browser)",
+    r"to view this video|please enable javascript|upgrading to a web browser|"
+    r"to view all|watch (the|this|our) |learn more about (the|why))",
     re.I)
 
 
@@ -539,13 +541,18 @@ def main():
     lex = Lexicon(LEX)
     old = load_library()
 
-    # 老库也过一遍政治过滤和作者清洗，保证规则一改全库自洽
+    # 老库也过一遍过滤、噪声清理和作者清洗，保证规则一改全库自洽
     kept, dropped = [], 0
     for a in old["articles"]:
         if is_blocked(a["title"], " ".join(a.get("body", []))):
             dropped += 1
             continue
         a["authors"] = [clean_author(x) for x in a.get("authors", []) if x][:3]
+        body = [p for p in a.get("body", []) if not BOILER.match(p.strip())
+                and not ("@" in p and len(p.split()) < 25)]
+        if len(body) != len(a.get("body", [])):
+            a["body"] = body
+            a["words"] = wc(" ".join(body))
         kept.append(a)
     old["articles"] = kept
     if dropped:
@@ -571,6 +578,14 @@ def main():
         merged.append(a)
     merged.sort(key=lambda a: (a.get("published") or "", a.get("source", "")), reverse=True)
     merged = merged[:MAX_ARTICLES]
+
+    # 滚动保留：丢掉 KEEP_DAYS 天前的文章（索引必须压在 1MB 以内）
+    if KEEP_DAYS > 0:
+        cutoff = time.strftime("%Y-%m-%d", time.gmtime(time.time() - KEEP_DAYS * 86400))
+        before = len(merged)
+        merged = [a for a in merged if not a.get("published") or a["published"][:10] >= cutoff]
+        if before != len(merged):
+            print(f"retention: dropped {before - len(merged)} older than {cutoff}", flush=True)
 
     links = crawl_links()
     idx_kb, shard_kb = emit(merged, links)
