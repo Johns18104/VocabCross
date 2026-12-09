@@ -73,6 +73,12 @@ jobs:
           done
           echo "push failed after retries"; exit 1
 
+      # 题库同样不进公开仓库，同步一份到私有数据仓库供云端取数
+      - name: Sync data to private repo
+        env:
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+        run: bash tools/sync_data_repo.sh "quiz: $(date -u +%Y-%m-%dT%H:%M)"
+
       # 前端会走 jsDelivr（境内比 api.github.com 快 5 倍以上），但它在分支上是
       # 12 小时缓存。不主动清，同学第二天看到的还是昨天的库。
       - name: Purge jsDelivr cache

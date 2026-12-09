@@ -69,6 +69,13 @@ jobs:
           done
           echo "push failed after retries"; exit 1
 
+      # 正文是第三方版权，不进公开仓库：同时同步一份到私有数据仓库。
+      # 云端服务从那边取数，公开仓库只留代码。
+      - name: Sync data to private repo
+        env:
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+        run: bash tools/sync_data_repo.sh "feed: $(date -u +%Y-%m-%dT%H:%M)"
+
       # 同上：前端优先走 jsDelivr，推完得主动清掉它的分支缓存
       - name: Purge jsDelivr cache
         continue-on-error: true

@@ -3,17 +3,26 @@
 每天一篇外刊的精读工具。这个仓库包含抓取流水线、文章库和前端。
 
 ```
-vocabcross/
+vocabcross/                public，只有代码
 ├── fetch.py              抓取、过滤、难度标注
 ├── gen_quiz.py           读后自测题库生成（LLM）
 ├── lexicon.json          ECDICT 提取的考试词表
-├── data/index.json       文章元数据（首页只读这个）
-├── data/s/<版本>/N.json  正文分片，每片 <96KB（留上一版目录）
-├── data/q/               题库分片 + 索引
+├── data/                 本地运行的样例（不是线上那份，线上在私有仓库）
+│   ├── index.json        文章元数据（首页只读这个）
+│   ├── s/<版本>/N.json   正文分片，每片 <96KB（留上一版目录）
+│   └── q/                题库分片 + 索引
 ├── web/                  前端（静态，能直接打开，也能被云端服务发出去）
 ├── cloud/app.py          云端服务：页面和数据同源，只读不写
+├── cloud/build.sh        组装部署目录（数据从私有仓库取）
+├── tools/                sync_data_repo.sh 数据同步 / purge_cdn.sh / make_local.py
 └── .github/workflows/    daily.yml 抓取（每天 07:00）/ quiz.yml 出题（每天 08:30、20:30）
+
+vocabcross-data/           private，只有数据：正文、题库、词典
 ```
+
+**代码和数据分两个仓库。** 正文与译文来自第三方开放稿源，著作权不属于本项目，
+不该跟着开源代码一起公开；所以真实数据放私有仓库 `vocabcross-data`，
+Actions 跑完两边都写（代码仓库记流水，数据仓库放全量），云端服务从数据仓库取。
 
 单文件一律压在 GitHub contents API 的 1MB 返回上限以内，所以文章库拆成
 「元数据 + 正文分片」，前端按需懒加载。

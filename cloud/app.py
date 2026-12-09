@@ -34,8 +34,33 @@ DATA = ROOT / "data"
 WEB = ROOT / "web"
 PORT = int(os.environ.get("PORT", "3000"))
 
-GH_RAW = "https://raw.githubusercontent.com/Johns18104/VocabCross/main/"
-GH_API = "https://api.github.com/repos/Johns18104/VocabCross/contents/"
+# 数据在私有仓库里（正文和译文是第三方版权，不跟着开源代码公开）。
+# 代码仓库是 public 的 VocabCross，但那里只有代码。
+DATA_REPO = os.environ.get("DATA_REPO", "Johns18104/vocabcross-data").strip()
+GH_RAW = f"https://raw.githubusercontent.com/{DATA_REPO}/main/"
+GH_API = f"https://api.github.com/repos/{DATA_REPO}/contents/"
+
+
+def _load_token():
+    """只读 token 的顺序：环境变量 → 部署目录下的 .vc_token。
+    后者由 build.sh 从本机密钥文件带进来，不进 git、不由 HTTP 暴露。"""
+    tok = os.environ.get("VC_TOKEN", "").strip()
+    if tok:
+        return tok
+    for p in (ROOT / ".vc_token", Path("/workspace/.vc_token")):
+        try:
+            if p.is_file():
+                return p.read_text().strip()
+        except Exception:
+            pass
+    return ""
+
+
+GH_TOKEN = _load_token()
+
+
+def _auth_header():
+    return {"Authorization": f"Bearer {GH_TOKEN}"} if GH_TOKEN else {}
 REFRESH_SEC = int(os.environ.get("REFRESH_SEC", "600"))   # 运行中：索引多久算旧
 # 进程活不过 30 分钟，所以每次重启其实就是一次「开机」。
 # 开机时若索引比这个更旧，就先同步再对外服务——宁可首屏多等一两秒，
@@ -86,6 +111,7 @@ def http_get(url, timeout=None):
     req = urllib.request.Request(url, headers={
         "User-Agent": "vocabcross-cloud/1.0",
         "Accept": "*/*",
+        **_auth_header(),
     })
     with _opener.open(req, timeout=timeout or FETCH_TIMEOUT) as r:
         return r.read()
