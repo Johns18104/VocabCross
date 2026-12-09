@@ -112,6 +112,11 @@
   /* 第三条路：raw.githubusercontent.com。没有匿名限额（api.github.com 是每 IP 每小时 60 次，
      在共享出口的网络上很容易撞满），也带 CORS；国内不少网络连不通，所以只当备胎。 */
   const RAW = "https://raw.githubusercontent.com/Johns18104/VocabCross/main/";
+  /* 第四条路，也是自建云端之后的首选：页面和数据同一个域。
+     只要页面不是从 GitHub/jsDelivr 那几处拿的，就说明它跑在自己的服务器上
+     （云端或本地 http 预览），此时 data/ 就在旁边，没有跨域、没有限额、没有 CDN 缓存。 */
+  const SELF = location.protocol.startsWith("http") &&
+               !/(^|\.)(github\.io|jsdelivr\.net|githubusercontent\.com)$/.test(location.hostname);
   // 分片重新划分过一次（350KB → 96KB），同名文件里装的已经不是同一批文章，
   // 旧的 localStorage 缓存必须作废，否则会拿着 s/0.json 的旧内容找不到 id。
   const DB_CACHE = "vc_idx2";
@@ -162,6 +167,11 @@
     await localReady;
     const local = localFile(path);
     if (local) return keep(local);
+    /* 自建云端：数据就在同一个域里，直接拿。不走下面那几条跨域链路——
+       它们的意义是「绕开国内访问 GitHub 的困难」，而同源没有这个问题。 */
+    if (SELF) {
+      try { return keep(await timed(path, 15000).then(asJSON)); } catch (e) {}
+    }
     // 第一轮：CDN 与 API 同时发，先到先用。API 慢但一定有，CDN 快但可能还没同步。
     try {
       return keep(await Promise.any([timed(MIRROR[0] + path, 9000).then(asJSON), viaApi(path, 20000)]));
@@ -207,6 +217,19 @@
     await localReady;
     const seed = VCLOCAL && VCLOCAL.idx;
     if (seed && applyIndex(seed)) route();
+
+    /* 自建云端：索引就在同源，拿到就是权威版，不用再等 API 校准、也不用担心 CDN 停在旧版。
+       拿不到（服务刚被回收、冷启动中）才退到下面那三路。 */
+    if (SELF) {
+      try {
+        const s = await timed("data/index.json", 20000).then(asJSON);
+        if (applyIndex(s)) {
+          try { localStorage.setItem(DB_CACHE, JSON.stringify(s)); } catch (e) {}
+          route();
+          return;
+        }
+      } catch (e) {}
+    }
 
     const paint = seed ? null : timed(MIRROR[0] + "data/index.json", 9000).then(asJSON).then((d) => ({ src: "cdn", d })).catch(() => null);
     const auth = viaApi("data/index.json", 20000).then((d) => ({ src: "api", d })).catch(() => null);
