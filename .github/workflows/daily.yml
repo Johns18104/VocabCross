@@ -74,7 +74,8 @@ jobs:
       - name: Sync data to private repo
         env:
           DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
-        run: bash tools/sync_data_repo.sh "feed: $(date -u +%Y-%m-%dT%H:%M)"
+        run: |
+          bash tools/sync_data_repo.sh "feed: $(date -u +%Y-%m-%dT%H:%M)"
 
       # 同上：前端优先走 jsDelivr，推完得主动清掉它的分支缓存
       - name: Purge jsDelivr cache
