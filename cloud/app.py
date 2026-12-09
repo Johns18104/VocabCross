@@ -14,10 +14,13 @@
 超了就起一个后台线程去 GitHub 拉索引；正文分片按需拉取、拉完落盘，
 进程下次被回收重启时磁盘上还在，不用重新下载。
 """
+import base64
 import gzip
+import hmac
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import urllib.parse
@@ -138,6 +141,74 @@ def shard_paths(idx):
     return "|".join(s.get("file", "") for s in (idx.get("shards") or []))
 
 
+# ---------------------------------------------------------------- 数据接收
+# 仓库要当「代码开源展示」用，真实的文章全文和题库不进公开仓库。
+# 于是数据的方向反过来：由 Actions 出完题后 POST 到这里，写进沙箱磁盘。
+# 沙箱磁盘跨重启保留（探针验过），所以这是可靠的落地方式。
+INGEST_TOKEN = os.environ.get("INGEST_TOKEN", "").strip()
+INGEST_MAX = 24 * 1024 * 1024          # 单次请求上限，够塞下一个版本的全部分片
+
+# 只认这四种路径。任何 ../ 或别的前缀一律拒掉，不做「先解析再判断」的宽容处理。
+ALLOWED_REL = re.compile(
+    r"^(index\.json|q/index\.json"
+    r"|s/\d{8,14}/[\w.-]+\.json"
+    r"|q/\d{8,14}/[\w.-]+\.json)$"
+)
+KEEP_VERSIONS = 2                      # 每个数据流留最近两个版本目录，旧的在写完后清掉
+
+
+def prune_versions(kind):
+    """kind = "s" 或 "q"，删掉除最新 KEEP_VERSIONS 个之外的分片目录。"""
+    base = DATA / kind
+    if not base.is_dir():
+        return []
+    dirs = sorted([d for d in base.iterdir() if d.is_dir()], key=lambda d: d.name, reverse=True)
+    gone = []
+    for d in dirs[KEEP_VERSIONS:]:
+        try:
+            shutil.rmtree(d)
+            gone.append(f"{kind}/{d.name}")
+        except Exception as e:
+            log("清理旧版本失败", d.name, type(e).__name__)
+    return gone
+
+
+def do_ingest(payload):
+    """payload = {"files": [{"path": "s/202612091200/0.json", "b64": "..."}]}
+    返回 (http_code, dict)。"""
+    files = payload.get("files")
+    if not isinstance(files, list) or not files:
+        return 400, {"error": "files 为空"}
+    written, skipped, pruned = [], [], []
+    for item in files:
+        rel = (item or {}).get("path", "")
+        b64 = (item or {}).get("b64", "")
+        if not ALLOWED_REL.match(rel):
+            skipped.append([rel, "路径不允许"])
+            continue
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except Exception:
+            skipped.append([rel, "base64 解不开"])
+            continue
+        if not raw:
+            skipped.append([rel, "内容为空"])
+            continue
+        p = local_path(rel)
+        if p is None:
+            skipped.append([rel, "越界"])
+            continue
+        write_atomic(p, raw)
+        written.append([rel, len(raw)])
+        # 索引一到，顺手把过期的版本目录清掉，别让磁盘无限长大
+        if rel.endswith("index.json"):
+            pruned += prune_versions("q" if rel.startswith("q/") else "s")
+    if written:
+        # 让下一次请求重新判断新鲜度，而不是拿着旧缓存等 10 分钟
+        _last_check[0] = time.time()
+    return 200, {"ok": True, "written": written, "skipped": skipped, "pruned": pruned}
+
+
 def refresh_index():
     """把两个索引（文章、题库）跟 GitHub 对齐。只换索引，不预拉分片——
     分片按需拉，多拉的那几片这一轮可能根本没人读。"""
@@ -251,6 +322,39 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path != "/api/ingest":
+            return self._json(404, {"error": "not found"})
+        if not INGEST_TOKEN:
+            return self._json(503, {"error": "未配置 INGEST_TOKEN，接收口关闭"})
+        # 用 hmac.compare_digest 比，别用 == 泄露长度信息
+        got = self.headers.get("X-VC-Token") or ""
+        if not hmac.compare_digest(got, INGEST_TOKEN):
+            log("ingest 口令不对，来源", self.client_address[0])
+            return self._json(403, {"error": "token 不对"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0:
+            return self._json(400, {"error": "空请求体"})
+        if n > INGEST_MAX:
+            return self._json(413, {"error": f"请求体过大 {n}"})
+        body = self.rfile.read(n)
+        if (self.headers.get("Content-Encoding") or "").lower() == "gzip":
+            try:
+                body = gzip.decompress(body)
+            except Exception:
+                return self._json(400, {"error": "gzip 解不开"})
+        try:
+            payload = json.loads(body)
+        except Exception:
+            return self._json(400, {"error": "不是合法 JSON"})
+        code, out = do_ingest(payload)
+        log("ingest", code, "写入", len(out.get("written") or []), "跳过", len(out.get("skipped") or []))
+        return self._json(code, out)
+
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
 
@@ -284,6 +388,7 @@ class Handler(BaseHTTPRequestHandler):
                 "quizzes": qn,
                 "index_age_s": int(time.time() - idx.stat().st_mtime) if idx.exists() else None,
                 "uptime_s": round(time.time() - BOOT, 1),
+                "ingest": bool(INGEST_TOKEN),
             })
 
         maybe_refresh()
@@ -316,13 +421,34 @@ class Handler(BaseHTTPRequestHandler):
 
 BOOT = time.time()
 
+
+def boot_refresh():
+    """开机同步索引。放后台线程，别挡住端口监听——
+    进程每 30 分钟就被回收一次，而每次回收后的第一个访客都在为首屏付账。"""
+    try:
+        with _lock:
+            _refreshing[0] = True
+            _last_check[0] = time.time()
+        t0 = time.time()
+        refresh_index()
+        print(f"[vc] 开机同步完成 用时 {time.time() - t0:.1f}s", flush=True)
+    except Exception as e:
+        print(f"[vc] 开机同步失败 {type(e).__name__}: {e}", flush=True)
+    finally:
+        _refreshing[0] = False
+
+
 if __name__ == "__main__":
     print(f"[vc] 启动 端口={PORT} 数据目录={DATA} 页面目录={WEB}", flush=True)
     idx = DATA / "index.json"
-    stale = True
-    if idx.exists():
-        stale = time.time() - idx.stat().st_mtime > STARTUP_REFRESH_SEC
-    if stale:
-        print("[vc] 索引缺失或已过期，开机先同步一次", flush=True)
+    if not idx.exists():
+        # 一个索引都没有，这时候对外服务也只能给错误页，不如先等下
+        print("[vc] 本地无索引，先同步再监听", flush=True)
         refresh_index()
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    elif time.time() - idx.stat().st_mtime > STARTUP_REFRESH_SEC:
+        print("[vc] 索引已过期，后台同步（不挡端口）", flush=True)
+        threading.Thread(target=boot_refresh, daemon=True).start()
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    srv.daemon_threads = True
+    print(f"[vc] 已监听 {PORT}", flush=True)
+    srv.serve_forever()
