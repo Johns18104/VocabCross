@@ -14,6 +14,7 @@
 超了就起一个后台线程去 GitHub 拉索引；正文分片按需拉取、拉完落盘，
 进程下次被回收重启时磁盘上还在，不用重新下载。
 """
+import gzip
 import json
 import os
 import re
@@ -55,6 +56,19 @@ MIME = {
 _lock = threading.Lock()
 _last_check = [0.0]
 _refreshing = [False]
+_gz_cache = {}
+
+
+def data_cache_for(rel):
+    """分片路径里带版本号（s/202612091200/3.json），内容永不改变，可以长缓存。
+    索引和 _last_run 这类固定路径必须每次问服务器，否则会拿着旧索引去找旧分片。"""
+    if rel in ("index.json", "q/index.json") or rel.endswith("/index.json") or rel.startswith("/"):
+        return "no-cache"
+    if rel.startswith(("s/", "q/")) and rel.count("/") >= 2:
+        return "public, max-age=31536000, immutable"
+    if rel == "dict.json":
+        return "public, max-age=604800"        # 词典一周内不用换
+    return "no-cache"
 
 # 沙箱里若有代理环境变量，urllib 会自动用；这里统一直连，避免代理坏了拖死拉取
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -191,15 +205,45 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass                    # 平台会收 stdout，这里不需要重复打
 
-    def _send(self, code, body, ctype, cache="no-cache"):
+    def _send(self, code, body, ctype, cache="no-cache", etag_src=None):
+        # 词典 3.7MB、分片几十 KB，不压缩的话境内要多等好几秒。
+        # 压缩结果按 (路径, 修改时间) 缓一次，别每个请求都压一遍。
+        raw_len = len(body)
+        enc = None
+        if raw_len > 1200 and ctype.startswith(("application/json", "application/javascript", "text/", "image/svg")):
+            if "gzip" in (self.headers.get("Accept-Encoding") or ""):
+                gz = None
+                if etag_src:
+                    key = (etag_src, raw_len)
+                    gz = _gz_cache.get(key)
+                    if gz is None:
+                        gz = gzip.compress(body, 6)
+                        if len(_gz_cache) > 64:
+                            _gz_cache.clear()
+                        _gz_cache[key] = gz
+                else:
+                    gz = gzip.compress(body, 6)
+                body = gz
+                enc = "gzip"
+
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        if enc:
+            self.send_header("Content-Encoding", enc)
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Cache-Control", cache)
         self.send_header("Access-Control-Allow-Origin", "*")
+        # 数据带版本号的文件内容永不变，静态页用修改时间做弱校验
+        if etag_src and cache != "no-cache":
+            self.send_header("ETag", 'W/"%d"' % raw_len)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def _send_file(self, p, cache):
+        ctype = MIME.get(p.suffix, "application/octet-stream")
+        self._send(200, p.read_bytes(), ctype, cache, etag_src=str(p))
 
     def _json(self, code, obj):
         self._send(code, json.dumps(obj, ensure_ascii=False).encode(), MIME[".json"])
@@ -248,26 +292,25 @@ class Handler(BaseHTTPRequestHandler):
             rel = path[len("/data/"):]
             if not rel or rel.endswith("/"):
                 return self._json(404, {"error": "not found"})
+            cache = data_cache_for(rel)
             p = local_path(rel)
             if p and p.exists() and p.stat().st_size > 0:
-                ctype = MIME.get(p.suffix, "application/octet-stream")
-                return self._send(200, p.read_bytes(), ctype)
+                return self._send_file(p, cache)
             if p is not None and rel.startswith(("s/", "q/")):
                 got = ensure_shard(rel)
                 if got:
-                    ctype = MIME.get(got.suffix, "application/octet-stream")
-                    return self._send(200, got.read_bytes(), ctype)
+                    return self._send_file(got, cache)
             return self._json(404, {"error": "missing"})
 
         # 其余一律走静态文件；hash 路由，所以任何路径都回 index.html
         rel = path.lstrip("/") or "index.html"
         p = (WEB / rel).resolve()
         if str(p).startswith(str(WEB.resolve())) and p.is_file():
-            ctype = MIME.get(p.suffix, "application/octet-stream")
-            return self._send(200, p.read_bytes(), ctype)
+            cache = "no-cache" if p.suffix in (".html",) else "public, max-age=300"
+            return self._send_file(p, cache)
         index = WEB / "index.html"
         if index.is_file():
-            return self._send(200, index.read_bytes(), MIME[".html"])
+            return self._send_file(index, "no-cache")
         return self._send(404, b"no index.html", "text/plain; charset=utf-8")
 
 
