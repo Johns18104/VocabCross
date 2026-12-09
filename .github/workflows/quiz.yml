@@ -1,14 +1,17 @@
 name: quiz-gen
 
 # 出题单独跑，不和抓取绑在一起。
-# 现在还欠着上百篇文章的题，所以按「一小时一轮、一轮二十篇」扫尾；
-# 一篇约两分钟（生成一次 + 复核一次），一轮大约四十分钟，timeout 给到 60 分钟。
-# 扫完之后 todo 为空，每轮几十秒就退出，那时把 cron 改回 6 小时一次即可。
-# 额度用尽不会硬跑：脚本自己提前收工，并把「余额度失败」和「题目不合格」分开记。
+# 节奏按「稳态需求」定，不按欠账期定：每天新增 15 篇 → 只需 30 套/天（约 75 分钟）。
+# 所以一天两轮（北京 08:30 / 20:30），每轮最多 60 套、超时 200 分钟：
+# 欠账期两轮就能吃掉一百多套，稳态时 todo 很快做完、几十秒就退出。
+# 一套约 2.5 分钟（生成 + 复核各一次调用），60 套 ≈ 150 分钟，留了余量。
+# 免费通道的额度/限速不会硬跑：脚本自己提前收工，并把「额度耗尽」和「题目不合格」分开记。
+# 注意：GitHub 的定时器不保证准点、偶尔整轮被吞，所以本机还有一个兜底看门狗
+# （tools/watch_quiz.sh + launchd），发现该跑没跑就手动 dispatch 一次。
 
 on:
   schedule:
-    - cron: "17 * * * *"
+    - cron: "30 0,12 * * *"   # UTC 00:30 / 12:30 = 北京 08:30 / 20:30
   workflow_dispatch:
   push:
     paths:
@@ -25,7 +28,7 @@ concurrency:
 jobs:
   quiz:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 200
 
     steps:
       - name: Checkout
@@ -48,7 +51,7 @@ jobs:
           FREE_LLM: "1"
           FREE_GAP: "12"
           # 一篇只出一套题，所以一轮 20 篇 = 20 套 ≈ 40 次调用
-          QUIZ_LIMIT: "20"
+          QUIZ_LIMIT: "60"
         run: python gen_quiz.py
 
       - name: Commit if changed
