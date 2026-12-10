@@ -41,8 +41,21 @@ else
   [ -d "$WORK/.git" ] || { echo "克隆数据仓库失败" >&2; exit 1; }
 fi
 
-rsync -a --delete --exclude ".DS_Store" --exclude "_fails.json" "$SRC/data/" "$WORK/data/"
+# 安全阀：下面是 --delete，本地少一篇，远端就少一篇。万一工作区没先把数据取回来
+# （等于拿空库去覆盖），这一下就是整库清空——2026-12-10 真发生过一次（168 篇 → 15 篇）。
+# 所以本地条数比远端少就直接拒绝，要缩减库得显式带 ALLOW_SHRINK=1。
+count_of() {
+  python3 -c "import json,sys;print(len(json.load(open(sys.argv[1])).get('articles') or []))" "$1" 2>/dev/null || echo 0
+}
+REMOTE_N=$(count_of "$WORK/data/index.json")
+LOCAL_N=$(count_of "$SRC/data/index.json")
+if [ "${ALLOW_SHRINK:-0}" != "1" ] && [ "$LOCAL_N" -lt "$REMOTE_N" ]; then
+  echo "拒绝同步：本地只有 $LOCAL_N 篇，远端有 $REMOTE_N 篇。" >&2
+  echo "多半是工作区没先跑 tools/load_data_repo.sh。确认要缩减库，带 ALLOW_SHRINK=1 重跑。" >&2
+  exit 1
+fi
 
+rsync -a --delete --exclude ".DS_Store" --exclude "_fails.json" "$SRC/data/" "$WORK/data/"
 cd "$WORK"
 git add -A
 if git diff --cached --quiet; then

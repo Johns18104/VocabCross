@@ -11,7 +11,7 @@ vocabcross/                public，只有代码
 ├── web/                  前端（静态，能直接打开，也能被云端服务发出去）
 ├── cloud/app.py          云端服务：页面和数据同源，只读不写
 ├── cloud/build.sh        组装部署目录（数据从私有仓库取）
-├── tools/                sync_data_repo.sh 数据同步 / purge_cdn.sh / make_local.py
+├── tools/                load_data_repo.sh 取回数据 / sync_data_repo.sh 同步 / make_local.py
 └── .github/workflows/    daily.yml 抓取（每天 07:00）/ quiz.yml 出题（每天 08:30、20:30）
 
 vocabcross-data/           private，只有数据：正文、题库、词典

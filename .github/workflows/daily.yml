@@ -44,6 +44,13 @@ jobs:
       - name: Install deps
         run: pip install -r requirements.txt
 
+      # 正文不在公开仓库里，checkout 出来是没有 data/ 的。
+      # 不先把已有库取回来，fetch.py 会当成空库重新抓十几篇，sync 的 --delete 就会把整库清空。
+      - name: Restore data from private repo
+        env:
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+        run: bash tools/load_data_repo.sh
+
       - name: Fetch articles
         env:
           MAX_NEW_PER_RUN: ${{ github.event.inputs.budget || '15' }}
@@ -57,8 +64,3 @@ jobs:
           DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: |
           bash tools/sync_data_repo.sh "feed: $(date -u +%Y-%m-%dT%H:%M)"
-
-      # 同上：前端优先走 jsDelivr，推完得主动清掉它的分支缓存
-      - name: Purge jsDelivr cache
-        continue-on-error: true
-        run: bash tools/purge_cdn.sh

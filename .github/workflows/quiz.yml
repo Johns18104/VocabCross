@@ -39,6 +39,13 @@ jobs:
         with:
           python-version: "3.11"
 
+      # 题库和正文都在私有仓库，checkout 出来没有 data/。
+      # 不先取回来，出题会以为一篇都没出过，sync 时把远端整库覆盖掉。
+      - name: Restore data from private repo
+        env:
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+        run: bash tools/load_data_repo.sh
+
       # 只要标准库，不用装依赖
       - name: Generate quiz
         env:
@@ -64,9 +71,3 @@ jobs:
           DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: |
           bash tools/sync_data_repo.sh "quiz: $(date -u +%Y-%m-%dT%H:%M)"
-
-      # 前端会走 jsDelivr（境内比 api.github.com 快 5 倍以上），但它在分支上是
-      # 12 小时缓存。不主动清，同学第二天看到的还是昨天的库。
-      - name: Purge jsDelivr cache
-        continue-on-error: true
-        run: bash tools/purge_cdn.sh
