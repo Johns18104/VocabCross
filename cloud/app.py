@@ -117,8 +117,8 @@ def http_get(url, timeout=None):
         return r.read()
 
 
-def _raw_fetch(rel):
-    return http_get(GH_RAW + rel)
+def _raw_fetch(rel, timeout=None):
+    return http_get(GH_RAW + rel, timeout)
 
 
 def _api_fetch(rel):
@@ -134,7 +134,10 @@ def fetch_remote(rel, timeout=None):
     用户那边就是「正文一直转圈」。两条并行，最慢也就一个超时周期。
     """
     limit = timeout or FETCH_TIMEOUT
-    futs = [_pool.submit(_raw_fetch, rel), _pool.submit(_api_fetch, rel)]
+    # raw 在不少机房的出网口是直接握手挂住（实测这台机器 raw 一直超时，api 却几百毫秒就回）。
+    # 给它短一点的期限：真通的话 6 秒够下一个小文件；挂住时不必陪它把整个周期等完——
+    # 以前每个「库里没有的分片」都要拖满 13 秒才回 404。
+    futs = [_pool.submit(_raw_fetch, rel, min(limit, 6)), _pool.submit(_api_fetch, rel)]
     try:
         for f in as_completed(futs, timeout=limit):
             try:
@@ -348,16 +351,37 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    def _drop_body(self):
+        """拒掉一个带 body 的 POST 时，必须把请求体读掉（或断开连接）。
+        不然残留字节留在 keep-alive 连接里，下一个请求会被当成畸形报文，
+        客户端收到的是莫名其妙 501「Unsupported method」。"""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0:
+            return
+        if n > INGEST_MAX:
+            self.close_connection = True        # 太大，不读了，直接断
+            return
+        try:
+            self.rfile.read(n)
+        except Exception:
+            self.close_connection = True
+
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         if path != "/api/ingest":
+            self._drop_body()
             return self._json(404, {"error": "not found"})
         if not INGEST_TOKEN:
+            self._drop_body()
             return self._json(503, {"error": "未配置 INGEST_TOKEN，接收口关闭"})
         # 用 hmac.compare_digest 比，别用 == 泄露长度信息
         got = self.headers.get("X-VC-Token") or ""
         if not hmac.compare_digest(got, INGEST_TOKEN):
             log("ingest 口令不对，来源", self.client_address[0])
+            self._drop_body()
             return self._json(403, {"error": "token 不对"})
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -366,6 +390,7 @@ class Handler(BaseHTTPRequestHandler):
         if n <= 0:
             return self._json(400, {"error": "空请求体"})
         if n > INGEST_MAX:
+            self.close_connection = True        # 不读这么大的体，回完就断
             return self._json(413, {"error": f"请求体过大 {n}"})
         body = self.rfile.read(n)
         if (self.headers.get("Content-Encoding") or "").lower() == "gzip":
@@ -407,9 +432,12 @@ class Handler(BaseHTTPRequestHandler):
             out = {"raw": {}, "api": {}}
             for k, fn in (("raw", lambda: http_get(GH_RAW + "data/q/index.json", 12)),
                           ("api", lambda: _api_fetch("data/q/index.json"))):
+                # 时间必须包住调用本身：写成 {"ms": 先算, "bytes": len(fn())}
+                # 的话 ms 量的是「开跑之前」，永远接近 0，自检看着像通了其实没测
                 t = time.time()
                 try:
-                    out[k] = {"ok": True, "ms": int((time.time() - t) * 1000), "bytes": len(fn())}
+                    data = fn()
+                    out[k] = {"ok": True, "ms": int((time.time() - t) * 1000), "bytes": len(data)}
                 except Exception as e:
                     out[k] = {"ok": False, "ms": int((time.time() - t) * 1000), "err": type(e).__name__}
             return self._json(200, out)
