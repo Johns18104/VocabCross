@@ -98,25 +98,17 @@
   const tagLabel = { zk: "中考", gk: "高考", cet4: "四级", cet6: "六级", ky: "考研", ielts: "雅思", toefl: "托福", gre: "GRE" };
 
   /* ---------------- 数据 ----------------
-     文章库由 GitHub Actions 每天抓取后提交到 Johns18104/VocabCross。
-     两条链路同时发，谁先回用谁：
-       · jsDelivr（gcore 节点）——境内实测 120KB/s，快
-       · api.github.com——境内只有 20–40KB/s，但一定拿得到最新提交
-     都挂了再退到页面同目录的 data/ 副本（file:// 直接打开时就靠它）。
-     push 之后 workflow 会 purge 一次 jsDelivr，CDN 不会停在昨天的旧库上。
-     库分两层：index.json（元数据，约 90KB，首页只靠它渲染）+ data/s/N.json
-     （正文分片，每片 90KB 左右——这个尺寸是照「打开一篇要等多久」定的）。 */
-  const REPO = "https://api.github.com/repos/Johns18104/VocabCross/contents/";
-  const MIRROR = ["https://gcore.jsdelivr.net/gh/Johns18104/VocabCross@main/",
-                  "https://fastly.jsdelivr.net/gh/Johns18104/VocabCross@main/"];
-  /* 第三条路：raw.githubusercontent.com。没有匿名限额（api.github.com 是每 IP 每小时 60 次，
-     在共享出口的网络上很容易撞满），也带 CORS；国内不少网络连不通，所以只当备胎。 */
-  const RAW = "https://raw.githubusercontent.com/Johns18104/VocabCross/main/";
-  /* 第四条路，也是自建云端之后的首选：页面和数据同一个域。
-     只要页面不是从 GitHub/jsDelivr 那几处拿的，就说明它跑在自己的服务器上
-     （云端或本地 http 预览），此时 data/ 就在旁边，没有跨域、没有限额、没有 CDN 缓存。 */
-  const SELF = location.protocol.startsWith("http") &&
-               !/(^|\.)(github\.io|jsdelivr\.net|githubusercontent\.com)$/.test(location.hostname);
+     数据只有两个来源，2026-12-10 起不再有第三个：
+       · 同源 data/ —— 云端服务把 data/ 和页面一起发出来，本地 http 预览也一样
+       · 页面同目录的 local.js —— file:// 双击时用（见 tools/make_local.py）
+     公开仓库里已经没有任何正文（历史也用 git filter-repo 清过），所以以前那套
+     jsDelivr / api.github.com / raw.githubusercontent 的竞速回退全部作废，删除。
+     库分两层：index.json（元数据，约 120KB，首页只靠它渲染）+ data/s/<版本>/N.json
+     （正文分片，每片 <96KB——这个尺寸是照「打开一篇要等多久」定的）。 */
+
+  /* 同源取数：页面跑在自己的服务器上（云端或本地 http）时走这条，
+     没有跨域、没有限额、没有 CDN 缓存。file:// 时不适用，那时走 local.js。 */
+  const SELF = location.protocol.startsWith("http");
   // 分片重新划分过一次（350KB → 96KB），同名文件里装的已经不是同一批文章，
   // 旧的 localStorage 缓存必须作废，否则会拿着 s/0.json 的旧内容找不到 id。
   const DB_CACHE = "vc_idx2";
@@ -130,7 +122,7 @@
     return new TextDecoder("utf-8").decode(bytes);
   }
 
-  /* 带超时的取文本：链路卡住时不能一直等，得让另一条顶上来 */
+  /* 带超时的取文本：链路卡住时不能一直等 */
   function timed(url, ms, opt) {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), ms);
@@ -143,18 +135,10 @@
     try { return JSON.parse(txt); } catch (e) { throw new Error("not json"); }
   }
 
-  function viaApi(path, ms) {
-    const bust = path + "?t=" + Math.floor(Date.now() / 3e5);
-    return timed(REPO + bust, ms, { headers: { Accept: "application/vnd.github+json" } })
-      .then((txt) => {
-        const j = JSON.parse(txt);
-        if (!j.content) throw new Error("empty");
-        return JSON.parse(b64utf8(j.content));
-      });
-  }
-
-  function viaRaw(path, ms) {
-    return timed(RAW + path + "?r=" + Math.floor(Date.now() / 6e5), ms).then(asJSON);
+  /* 同源重取一次，带时间戳绕开浏览器缓存。索引/分片「可能是旧的」这种情况，
+     以前是去问 GitHub 要权威版；现在数据就在旁边，重取同源那份即可。 */
+  function refetch(path, ms) {
+    return timed(path + "?v=" + Date.now(), ms).then(asJSON);
   }
 
   async function getJSON(rel, cacheKey) {
@@ -167,21 +151,12 @@
     await localReady;
     const local = localFile(path);
     if (local) return keep(local);
-    /* 自建云端：数据就在同一个域里，直接拿。不走下面那几条跨域链路——
-       它们的意义是「绕开国内访问 GitHub 的困难」，而同源没有这个问题。 */
+    // 同源取数：云端和本地 http 预览都走这里
     if (SELF) {
       try { return keep(await timed(path, 15000).then(asJSON)); } catch (e) {}
     }
-    // 第一轮：CDN 与 API 同时发，先到先用。API 慢但一定有，CDN 快但可能还没同步。
-    try {
-      return keep(await Promise.any([timed(MIRROR[0] + path, 9000).then(asJSON), viaApi(path, 20000)]));
-    } catch (e) {}
-    // 第二轮：备用 CDN 节点 → raw.githubusercontent → 页面同目录的副本（离线也能读）
-    for (const fn of [() => timed(MIRROR[1] + path, 9000).then(asJSON),
-                      () => viaRaw(path, 12000),
-                      () => timed(path + "?v=" + Date.now(), 15000).then(asJSON)]) {
-      try { return keep(await fn()); } catch (e) {}
-    }
+    // 最后一条：页面同目录的副本（本地 http 预览时 data/ 就在旁边）
+    try { return keep(await timed(path + "?v=" + Date.now(), 15000).then(asJSON)); } catch (e) {}
     return null;
   }
 
@@ -201,9 +176,8 @@
       d.articles.forEach((a) => { a._tried = false; a._apiTried = false; });
       dropShardCaches();
     }
-    /* 索引被校准（CDN 旧版 → API 权威版）时，DB 里的文章对象全是重新建的，正文就丢了——
-       原来会因此再去请求一次分片，运气不好就落到「正文没取到」。已经拉到手的正文按 id
-       搬过去，换索引不动正在读的这一篇。 */
+    /* 索引被替换（例如缓存的旧版 → 同源新版）时，DB 里的文章对象全是重新建的，正文就丢了。
+       已经拉到手的正文按 id 搬过去，换索引不动正在读的这一篇。 */
     if (prev) d.articles.forEach((a) => { const o = prev.get(a.id); if (o && o.body) a.body = o.body; });
     return true;
   }
@@ -211,54 +185,30 @@
   async function loadIndex() {
     try { applyIndex(JSON.parse(localStorage.getItem(DB_CACHE) || "null")); } catch (e) {}
 
-    /* file:// 打开时用本地包里的索引直接画：它和同目录那几个 JSON 是同一版，路径一定对得上。
-       CDN 那份反而可能更旧，不能拿它盖掉（这正是「正文闪一下又没了」的上游原因）。
-       本地包在的时候也不去问 CDN 了，只问 API/raw，有更新的才换。 */
+    /* file:// 打开时用本地包里的索引直接画：它和同目录那几个 JSON 是同一版，路径一定对得上。 */
     await localReady;
     const seed = VCLOCAL && VCLOCAL.idx;
     if (seed && applyIndex(seed)) route();
 
-    /* 自建云端：索引就在同源，拿到就是权威版，不用再等 API 校准、也不用担心 CDN 停在旧版。
-       拿不到（服务刚被回收、冷启动中）才退到下面那三路。 */
+    /* 同源索引就是权威版：云端和本地 http 预览都在这里拿到最新的一份，
+       不用校准、不用竞速。拿不到（服务刚被回收、冷启动中）才重试一次。 */
     if (SELF) {
-      try {
-        const s = await timed("data/index.json", 20000).then(asJSON);
-        if (applyIndex(s)) {
-          try { localStorage.setItem(DB_CACHE, JSON.stringify(s)); } catch (e) {}
-          route();
-          return;
-        }
-      } catch (e) {}
-    }
-
-    const paint = seed ? null : timed(MIRROR[0] + "data/index.json", 9000).then(asJSON).then((d) => ({ src: "cdn", d })).catch(() => null);
-    const auth = viaApi("data/index.json", 20000).then((d) => ({ src: "api", d })).catch(() => null);
-    const raw = viaRaw("data/index.json", 12000).then((d) => ({ src: "raw", d })).catch(() => null);
-    const ok = (p) => p.then((v) => { if (!v) throw new Error("none"); return v; });
-
-    /* 谁先到用谁，但要记住是谁：分片路径就写在索引里，而 jsDelivr 的旧副本可能停在一周前，
-       拿它去请求分片必然 404（而且要把三条链路的超时全等完）。API 那份是权威的，
-       它先到就直接用它、不再校准——实测境内它常常比 CDN 还快。 */
-    let first = null;
-    if (!seed) {
-      try { first = await Promise.any([ok(paint), ok(auth), ok(raw)]); } catch (e) {}
-      if (first && applyIndex(first.d)) route();
-      if (first && first.src !== "cdn") {
-        try { localStorage.setItem(DB_CACHE, JSON.stringify(first.d)); } catch (e) {}
-        return;
+      for (const ms of [20000, 15000]) {
+        try {
+          const s = await timed("data/index.json", ms).then(asJSON);
+          if (applyIndex(s)) {
+            try { localStorage.setItem(DB_CACHE, JSON.stringify(s)); } catch (e) {}
+            route();
+            return;
+          }
+        } catch (e) {}
       }
     }
 
-    const good = await (seed ? auth.then((v) => v || raw) : auth);
-    if (good && shardPaths(good.d)) {
-      const changed = seed ? shardPaths(good.d) !== shardPaths(seed) : (first ? shardPaths(good.d) !== shardPaths(first.d) : false);
-      if (applyIndex(good.d) && changed) route();   // 分片路径变了才重画，否则不打扰阅读
-      try { localStorage.setItem(DB_CACHE, JSON.stringify(good.d)); } catch (e) {}
-    } else if (!DB.articles.length) {
-      /* CDN 与 API 都不通（断网、被墙、接口限额）时，退回页面同目录那份副本。
-         以前只给正文分片留了这条路，索引没有——结果库明明在本地，首页还是那句「正在载入」。 */
+    /* 还没画出来：最后试一次页面同目录的副本（本地 http 预览时它就在旁边）。 */
+    if (!DB.articles.length) {
       try {
-        const local = asJSON(await timed("data/index.json?v=" + Date.now(), 15000));
+        const local = await refetch("data/index.json", 15000);
         if (applyIndex(local)) route();
       } catch (e) {}
       if (!DB.articles.length) loadFail();     // 全都不通，别让人对着「正在载入」干等
@@ -276,18 +226,17 @@
   }
 
   /* 正文按分片懒加载：打开某篇时才拉它所在的那一片，读完缓存在内存 + localStorage */
-  /* CDN 与 API 竞速的代价：CDN 可能还停在上一版（缓存 12 小时）。
+  /* 索引可能还停在上一版（浏览器缓存了旧的 index.json）。
      索引说这篇在第 N 片、而本地/缓存的那一片里找不到它，就是碰上了这种情况——
-     直接问 API 要一次同一片，不走 CDN。 */
+     同源重取一次同一片。 */
   async function refetchShard(file, key) {
-    for (const ask of [() => viaApi("data/" + file, 20000), () => viaRaw("data/" + file, 15000)]) {
-      try {
-        const fresh = await ask();
-        if (key && fresh) { try { localStorage.setItem(key, JSON.stringify(fresh)); } catch (e) {} }
-        return fresh;
-      } catch (e) {}
+    try {
+      const fresh = await refetch("data/" + file, 15000);
+      if (key && fresh) { try { localStorage.setItem(key, JSON.stringify(fresh)); } catch (e) {} }
+      return fresh;
+    } catch (e) {
+      return null;
     }
-    return null;
   }
 
   async function ensureBody(a) {
@@ -301,29 +250,23 @@
       if (pack) shardMem[sh.file] = pack;
     }
     if (!pack) {
-      pack = await getJSON("data/" + sh.file + "?ref=main", key);
+      pack = await getJSON("data/" + sh.file, key);
       if (pack) shardMem[sh.file] = pack;
     }
     let full = pack && (pack.articles || []).find((x) => x.id === a.id);
     if (!full && !a._apiTried) {
       a._apiTried = true;
-      /* 索引旧了：CDN 那份指着的是上一版分片（同一个文件里装的已经不是这批文章，或者干脆 404）。
-         先问一次索引——路径变了就换库重画，省得在旧路径上把三条链路都等一遍。
-         顺序是「同目录副本 → API → raw」：副本跟页面是同一版，一读就到，而且和页面同源，
-         经本地服务打开时连限额都不吃；api.github.com 那边匿名只有每小时 60 次。 */
-      for (const ask of [() => timed("data/index.json?v=" + Date.now(), 8000).then(asJSON),
-                         () => viaApi("data/index.json", 12000),
-                         () => viaRaw("data/index.json", 10000)]) {
-        let freshIdx = null;
-        try { freshIdx = await ask(); } catch (e) { continue; }
+      /* 索引旧了：它指着的是上一版分片（同一个文件里装的已经不是这批文章，或者干脆 404）。
+         先同源重取一次索引——路径变了就换库重画，省得在旧路径上白等。 */
+      try {
+        const freshIdx = await refetch("data/index.json", 10000);
         const nowSh = freshIdx && (freshIdx.shards || []).find((s) => s.ids.includes(a.id));
         if (nowSh && nowSh.file !== sh.file && applyIndex(freshIdx)) {
           try { localStorage.setItem(DB_CACHE, JSON.stringify(freshIdx)); } catch (e) {}
           route();
           return a;
         }
-        if (nowSh) break;              // 别的源路径也一样，说明索引没旧，问题在这一片本身
-      }
+      } catch (e) {}
       const fresh = await refetchShard(sh.file, key);
       if (fresh) {
         shardMem[sh.file] = fresh;
@@ -855,10 +798,10 @@
     const idx = DB.qidx;
     if (!idx || !idx.shards) return null;
     let sh = idx.shards.find((s) => s.ids.includes(a.id));
-    if (!sh && !DB._qidxTried) {       // 题库索引可能还是 CDN 的旧版
+    if (!sh && !DB._qidxTried) {       // 题库索引可能是旧版
       DB._qidxTried = true;
       try {
-        const fresh = await viaApi("data/q/index.json", 20000);
+        const fresh = await refetch("data/q/index.json", 10000);
         if (fresh && fresh.shards) {
           DB.qidx = fresh;
           try { localStorage.setItem(QIDX_KEY, JSON.stringify(fresh)); } catch (e) {}
@@ -870,11 +813,11 @@
     const key = QSH_KEY + sh.file;
     let pack = quizMem[sh.file];
     if (!pack) { try { pack = JSON.parse(localStorage.getItem(key) || "null"); } catch (e) {} }
-    if (!pack) pack = await getJSON("data/" + sh.file + "?ref=main", key);
+    if (!pack) pack = await getJSON("data/" + sh.file, key);
     if (!pack) return null;
     quizMem[sh.file] = pack;
     let hit = (pack.items || []).find((x) => x.a === a.id);
-    if (!hit && !a._qTried) {          // 同 ensureBody：CDN 可能还是旧的一片
+    if (!hit && !a._qTried) {          // 同 ensureBody：缓存的可能还是旧的一片
       a._qTried = true;
       const fresh = await refetchShard(sh.file, key);
       if (fresh) { quizMem[sh.file] = fresh; hit = (fresh.items || []).find((x) => x.a === a.id); }
@@ -1173,7 +1116,9 @@ ${cfg.hint}
     bar.style.left = Math.max(8, Math.min(innerWidth - bw - 8, r.left + r.width / 2 - bw / 2)) + "px";
     let top = r.top - bh - 10;
     if (top < 8) top = r.bottom + 10;                 // 贴着顶部就翻到下面
-    bar.style.top = Math.min(innerHeight - bh - 8, top) + "px";
+    /* 上下都夹住：选区在视口上方（滚动后残留的选区）时 top 会是负数，
+       工具条跑出屏幕就点不到了。以前只夹了下边界，所以偶发「点了没反应」。 */
+    bar.style.top = Math.max(8, Math.min(innerHeight - bh - 8, top)) + "px";
     bar.querySelectorAll("[data-c]").forEach((b) => (b.onclick = () => addHl("", b.dataset.c)));
     bar.querySelectorAll("[data-t]").forEach((b) => (b.onclick = () => addHl(b.dataset.t, "")));
     bar.querySelector('[data-a="word"]').onclick = () => {

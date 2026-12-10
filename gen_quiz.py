@@ -19,6 +19,7 @@
 """
 import json
 import os
+import random
 import re
 import shutil
 import sys
@@ -368,6 +369,19 @@ def canon_type(t):
     return TYPE_ALIAS.get(re.sub(r"[^a-z]", "", str(t or "").lower()), "detail")
 
 
+def shuffle_options(opts, ans):
+    """打乱选项顺序，返回 (新选项, 新答案下标)。
+
+    模型出题时有很强的位置偏好：实测 1165 道题里正确答案落在 A 的占 39.7%、
+    D 只占 13.8%（均匀应是 25%）。不打乱的话「全选 A」能白拿四成正确率，
+    题目就失去检验意义了。所以每道题都重新洗一遍，答案下标跟着走。
+    """
+    idx = list(range(len(opts)))
+    random.shuffle(idx)
+    new_opts = [opts[i] for i in idx]
+    return new_opts, idx.index(ans)
+
+
 def sanitize(article, items, verdicts):
     body_n = norm("\n\n".join(article["body"]))
     ok = []
@@ -385,6 +399,7 @@ def sanitize(article, items, verdicts):
         if v and not v.get("ok", True):
             print(f"    drop q{k}: {str(v.get('why'))[:60]}", flush=True)
             continue
+        opts, ans = shuffle_options(opts, ans)
         ok.append({"type": canon_type(it.get("type")), "stem": it["stem"].strip(),
                    "options": opts, "answer": ans, "evidence": ev,
                    "explain": it["explain"].strip()})
@@ -432,7 +447,44 @@ def save_run_log(todo, made, total):
         print(f"    （运行日志没写成：{e}）", flush=True)
 
 
+USAGE = """\
+gen_quiz.py — 给还没出题的文章生成读后自测题（两套：六级侧重 / 雅思侧重）
+
+用法：
+    python gen_quiz.py                补题（每轮最多 QUIZ_LIMIT 篇，默认 20）
+    python gen_quiz.py --reindex      只按磁盘上的题库重建索引和分片，不出题、不耗额度
+    python gen_quiz.py --dry-run      只看有多少篇待出题、会用哪条通道，什么都不写
+    python gen_quiz.py -h | --help    显示这段说明
+
+环境变量：
+    LLM_POOL    多厂商/多 key 的池子（JSON 数组），一把额度用完自动换下一把
+    LLM_KEY     单 key 的老写法（配合 LLM_MODEL / LLM_BASE）
+    FREE_LLM    1=启用免费通道（默认开），0=只用付费池
+    QUIZ_LIMIT  每轮最多出几篇，默认 20
+"""
+
+
 def main():
+    if "-h" in sys.argv or "--help" in sys.argv:
+        print(USAGE, end="")
+        return 0
+    if "--dry-run" in sys.argv:
+        # 只看状态，不连模型、不写任何文件。之前没有这个开关，误敲一次就真出题、真花额度。
+        chans = providers()
+        articles = load_articles()
+        quizzes = load_quizzes()
+        fails = load_fails()
+        todo = [a for a in articles
+                if len((quizzes.get(a["id"]) or {}).get("sets", {})) < len(SETS)
+                and fails.get(a["id"], 0) < 3]
+        print(f"文章 {len(articles)} | 已出题 {len(quizzes)} | 待补 {len(todo)}"
+              f" | 本轮上限 {LIMIT}")
+        print("可用通道：" + (" → ".join(c["name"] for c in chans) if chans else "无"))
+        half = [k for k, v in quizzes.items() if 0 < len(v.get("sets", {})) < len(SETS)]
+        if half:
+            print(f"其中 {len(half)} 篇只有半套题（会在下一轮补齐）")
+        print("（--dry-run：没有写任何文件，也没有请求模型）")
+        return 0
     if "--reindex" in sys.argv:
         merged = load_quizzes_from_disk()
         i_kb, q_kb = emit_quizzes(merged)
