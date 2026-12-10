@@ -384,8 +384,26 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
 
+        if path == "/api/ping":
+            # 保温器专用（Cloudflare Worker 每 5 分钟敲一次）。
+            # 只回一个 ok：不透露文章数、uptime、写入口是否开着，让敲门的响应本身没有情报价值。
+            # 也刻意不调 maybe_refresh()，理由见下面 /api/health 那段。
+            return self._json(200, {"ok": True})
+
         if path == "/api/net":
-            # 自检：这台机器能不能出网取数。不能的话数据就只能靠每次部署带上来的那份。
+            # 自检：这台机器能不能出网取数。
+            # 每次调用会带着 token 去打两个 GitHub 接口，所以不能再让拿到链接的人随手触发——
+            # 刷多了会把 GitHub 每小时配额吃满，连累正常的数据同步。
+            # 认的凭据是「本机那把数据 token」：它已经在这台机器的磁盘上，运维时
+            # curl -H "X-VC-Token: $(cat ~/.vocabcross/data_token)" 就能用；
+            # 线上没有配 INGEST_TOKEN 也不影响这个口可用。
+            # 两者都不匹配一律 404（不暴露这个口存在）。
+            got = self.headers.get("X-VC-Token") or ""
+            if not (
+                (INGEST_TOKEN and hmac.compare_digest(got, INGEST_TOKEN))
+                or (GH_TOKEN and hmac.compare_digest(got, GH_TOKEN))
+            ):
+                return self._json(404, {"error": "not found"})
             out = {"raw": {}, "api": {}}
             for k, fn in (("raw", lambda: http_get(GH_RAW + "data/q/index.json", 12)),
                           ("api", lambda: _api_fetch("data/q/index.json"))):
