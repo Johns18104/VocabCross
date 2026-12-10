@@ -10,8 +10,8 @@ on:
         description: "本次最多新增篇数"
         required: false
         default: "15"
-  # 手动触发用：改一下脚本/配置并 push 就会跑一次
-  # 机器人只提交 data/，不在下面的路径里，所以不会自触发循环
+  # 手动触发用：改这几处文件并 push 就会跑一次。
+  # 机器人已经不提交任何文件（数据只进私有仓库），所以不存在自触发循环。
   push:
     paths:
       - "fetch.py"
@@ -50,27 +50,8 @@ jobs:
           KEEP_DAYS: "60"
         run: python fetch.py
 
-      - name: Commit if changed
-        run: |
-          git config user.name  "vocabcross-bot"
-          git config user.email "vocabcross-bot@users.noreply.github.com"
-          git add -A data
-          if git diff --staged --quiet; then
-            echo "no change"
-            exit 0
-          fi
-          COUNT=$(python -c "import json;print(json.load(open('data/index.json'))['count'])")
-          git commit -m "feed: update library ($COUNT articles) $(date -u +%Y-%m-%d)"
-          # 出题任务可能同时在写 data/，这里先合并再推，被抢就重试
-          for i in 1 2 3 4 5; do
-            git pull --rebase --autostash origin main || { git rebase --abort 2>/dev/null; sleep 4; continue; }
-            git push && exit 0
-            sleep 4
-          done
-          echo "push failed after retries"; exit 1
-
-      # 正文是第三方版权，不进公开仓库：同时同步一份到私有数据仓库。
-      # 云端服务从那边取数，公开仓库只留代码。
+      # 正文是第三方版权，不进公开仓库：抓完直接同步到私有数据仓库。
+      # 云端服务从那边取数，公开仓库只留代码（历史里的 data/ 也已清掉）。
       - name: Sync data to private repo
         env:
           DATA_TOKEN: ${{ secrets.DATA_TOKEN }}

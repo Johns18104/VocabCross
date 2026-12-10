@@ -4,6 +4,8 @@ __pycache__/
 .DS_Store
 .env
 .env.local
+# 正文/题库只进私有仓库 vocabcross-data，公开仓库只留代码
+data/
 web/data/index.json
 web/data/s/
 web/data/q/
