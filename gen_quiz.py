@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """读后自测题库生成器
 
-对文章库中还没有题目的文章，调 LLM 出 5 道阅读理解单选题，再跑一次独立校验，
-通过后写进 data/q/ 分片。题目一次生成、全用户共享，运行时零成本。
+对文章库中还没有题目的文章，调 LLM 一次出两套（六级侧重 + 雅思侧重，共 10 道）
+阅读理解单选题，再跑一次独立复核，通过后写进 data/q/ 分片。
+题目一次生成、全用户共享，运行时零成本。
 
 通道：配了 LLM_KEY 用你自己的（智谱/Groq/DeepSeek 等 OpenAI 兼容服务）；
 没配则自动走免密钥的免费通道，不需要注册、不需要任何配置。
@@ -16,13 +17,16 @@
   FREE_MODEL  默认 openai-fast
   FREE_GAP    免费通道两次调用的最小间隔秒数，默认 12（匿名额度限速，太快会被 503）
   QUIZ_LIMIT  本次最多处理几篇，默认 20，0 表示不限
+  GEN_WORKERS 并行路数上限，默认 4；实际取「可用通道数」与它的较小值，通道少时自动串行
 """
 import json
 import os
+import queue
 import random
 import re
 import shutil
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -45,6 +49,9 @@ FREE_GAP = float(os.environ.get("FREE_GAP", "12"))
 ALLOW_FREE = os.environ.get("FREE_LLM", "1") != "0"
 
 LIMIT = int(os.environ.get("QUIZ_LIMIT", "20"))
+# 并行路数上限：实际取 min(可用通道数, 这个值)。同一条 key 开两路只会一起撞限速，
+# 所以线程数绝不超过通道数。
+MAX_WORKERS = int(os.environ.get("GEN_WORKERS", "4"))
 SHARD_BYTES = 300 * 1024
 
 
@@ -182,7 +189,16 @@ def save_fails(d):
     json.dump(d, open(FAILS, "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
 
 
+_EMIT_LOCK = threading.RLock()
+
+
 def emit_quizzes(quizzes):
+    """几路并行时可能同时喊写盘，套一把锁；真正干活的是 _emit_quizzes。"""
+    with _EMIT_LOCK:
+        return _emit_quizzes(quizzes)
+
+
+def _emit_quizzes(quizzes):
     """分片同样放进版本目录：题库每 2 小时重写一次，若沿用固定路径，
     CDN 上那份很可能是上一篇的旧内容，前端就会读到「这篇没题」。"""
     ver = time.strftime("%Y%m%d%H%M")
@@ -230,13 +246,25 @@ _DEAD = set()          # 额度用尽的通道，本轮不再尝试（402 重试
 _QUOTA_OUT = [False]
 _LAST_OK = None        # 最近一次成功的是哪个通道，用来写运行日志
 _USED = {}             # 本轮各通道成功次数
+_TL = threading.local()   # 每个线程盯住自己那一组通道，免得几路并行挤在同一个 key 上
+_METRIC_LOCK = threading.Lock()
 
 
 def chat(messages, temperature=0.35, retries=2):
-    """依次尝试可用通道；任一通道拿到内容就返回。全部失败返回 None（上层当次跳过）。"""
+    """依次尝试可用通道；任一通道拿到内容就返回。全部失败返回 None（上层当次跳过）。
+
+    并行时每个线程只走自己那组通道（见 _TL.chans）：同一条 key 被两路同时打，
+    限速会一起触发，反而比串行还慢。
+    """
+    mine = getattr(_TL, "chans", None)
+    chans = list(mine or providers())
+    if mine:
+        # 自己这条通道额度用尽时别干等：补上池子里其他还活着的。
+        # 几路同时回落会撞在一起，但 _LAST 里的间隔会自然把它们错开，不会超频。
+        chans += [p for p in providers() if p not in chans]
     last = None
     all_quota = True       # 试过的通道是否都只是「额度/限速」问题，没有一条是真给了坏内容
-    for p in providers():
+    for p in chans:
         if p["name"] in _DEAD:
             continue
         pq = True          # 这一条通道自己的归因
@@ -258,7 +286,8 @@ def chat(messages, temperature=0.35, retries=2):
                     global _LAST_OK
                     _LAST_OK = p["name"]
                     _QUOTA_OUT[0] = False
-                    _USED[p["name"]] = _USED.get(p["name"], 0) + 1
+                    with _METRIC_LOCK:
+                        _USED[p["name"]] = _USED.get(p["name"], 0) + 1
                     return txt
                 last = f"{p['name']} 空回复"
                 pq = False          # 有额度但模型没给东西，属于质量问题
@@ -303,14 +332,26 @@ def norm(s):
     return re.sub(r"\s+", " ", s).strip().lower()
 
 
-def gen_set(article, key, prev_items):
-    cfg = SETS[key]
+def gen_both(article, need):
+    """一次调用把需要补的套别一起要回来（通常两组 = 10 题）。
+
+    原来一篇要两次生成 + 两次复核，来回四趟；实测一趟 4~5 分钟（等模型 60~90 秒
+    + 通道间隔），60 篇要四个多小时。合并成一次往返后调用数直接减半。
+    代价是一次写 10 道更容易漏字段，所以下游按组独立判，哪组不够 4 题只丢那组。
+    只缺一套时 prompt 里就只要那一组，不白花一半篇幅。
+    """
     body = "\n\n".join(article["body"])[:9000]
-    avoid = ""
-    if prev_items:
-        stems = "\n".join(f"- {it.get('stem') or ''}" for it in prev_items)
-        avoid = ("\n同一篇文章还会出另一套题，下面这些题目已经出过，你的新题不得与它们考同一个点"
-                 "（同一个句子可以，但要换个角度）：\n" + stems + "\n")
+    blocks = []
+    for key in need:
+        cfg = SETS[key]
+        blocks.append(f"{key} 组（{cfg['label']}）：2 道细节题、1 道词义题、1 道主旨题、"
+                      f"1 道{cfg['fifth']}题。{cfg['hint']}")
+    spec = "\n".join(blocks)
+    both = ("两组不得考同一个点（同一个句子可以，但要换个角度）。每组各自独立成套，"
+            "读者可能只做其中一组。\n" if len(need) > 1 else "")
+    sample = json.dumps({k: [{"type": "detail", "stem": "...", "options": ["...", "...", "...", "..."],
+                              "answer": 0, "evidence": "...", "explain": "..."}] for k in need},
+                        ensure_ascii=False)
 
     user = f"""文章标题：{article['title']}
 难度：{article.get('cefr', 'B2')}，{article.get('words', 0)} 词
@@ -318,35 +359,48 @@ def gen_set(article, key, prev_items):
 正文：
 {body}
 
-请出 5 道单选题，题型固定为：2 道细节题、1 道词义题、1 道主旨题，以及 1 道{cfg['fifth']}题。
-{cfg['hint']}
-{avoid}
+请出 {len(need) * 5} 道单选题，分成 {len(need)} 组（{"、".join(need)}），每组 5 道。
+
+{spec}
+{both}
 硬性要求：
 1. 题干和选项用英文；选项必须用同义改写，不要照抄原文短语（词义题问的那个词本身除外）。
 2. 四个选项长度接近，都必须在语法和文章语境上讲得通；干扰项要做成"读快了会选"的那种，
    不能一眼排除，也不能靠常识就能猜出答案。
-3. evidence 字段必须逐字摘自原文，是能直接支撑正确答案的那一句，不要改写、不要拼接。
+3. 每道题的 evidence 都必须逐字摘自原文、是能直接支撑正确答案的那一句，不要改写、不要拼接；
+   缺 evidence 的题作废。
 4. explain 用中文，先讲正确答案为什么对，再用一句话说明最容易误选的干扰项错在哪里。
 
-只输出 JSON，格式：
-{{"items":[{{"type":"detail","stem":"...","options":["...","...","...","..."],"answer":0,"evidence":"...","explain":"..."}}]}}
-其中 answer 是正确选项的下标（0-3），type 取 detail / vocab / main / {cfg['fifth']}。"""
+只输出 JSON，每组一个数组：
+{sample}
+answer 是正确选项下标（0-3），type 取 detail / vocab / main / infer / ref。"""
 
     text = chat([{"role": "system", "content": SYS}, {"role": "user", "content": user}])
-    data = parse_json(text)
-    return (data or {}).get("items") or []
+    data = parse_json(text) or {}
+    cand = data.get("sets") if isinstance(data.get("sets"), dict) else data
+    got = {}
+    for k, v in (cand or {}).items():
+        kk = str(k).strip().lower()
+        if kk in SETS and isinstance(v, list):
+            got[kk] = v
+    return {k: got.get(k, []) for k in need}
 
 
-def verify(article, items):
+def verify_groups(article, groups):
+    """一次复核多组题（通常是 10 道），把两次往返压成一次。
+
+    groups: {set_key: [items]}；返回 {set_key: {i: verdict}}。
+    模型偶尔漏字段（实测漏 evidence），所以一律用 get：一个残缺的 item 不能让整轮崩掉。
+    """
     body = "\n\n".join(article["body"])[:9000]
-    # 模型偶尔漏字段（实测漏 evidence），这里必须用 get：一个残缺的 item 不能让整轮出题崩掉
-    payload = [{"i": k, "stem": it.get("stem") or "", "options": it.get("options") or [],
+    flat = [(key, k, it) for key, items in groups.items() for k, it in enumerate(items)]
+    payload = [{"i": n, "stem": it.get("stem") or "", "options": it.get("options") or [],
                 "answer": it.get("answer"), "evidence": it.get("evidence") or ""}
-               for k, it in enumerate(items)]
+               for n, (_, _, it) in enumerate(flat)]
     user = f"""文章正文：
 {body}
 
-下面 5 道题的答案判定，请逐题复核。每道题判断两件事：
+下面 {len(payload)} 道题的答案判定，请逐题复核。每道题判断两件事：
 (1) 括号里给出的答案是否唯一成立、原文是否支持；
 (2) 是否存在另一个选项同样说得通（尤其是"读快了也对"的情况）。
 
@@ -355,8 +409,17 @@ def verify(article, items):
 只输出 JSON：{{"verdicts":[{{"i":0,"ok":true,"why":""}}]}}
 ok 为 false 时 why 用一句中文说明问题。不要客套，判断要严格。"""
     text = chat([{"role": "system", "content": SYS}, {"role": "user", "content": user}], temperature=0.1)
-    data = parse_json(text)
-    return {v.get("i"): v for v in (data or {}).get("verdicts", [])}
+    data = parse_json(text) or {}
+    vmap = {}
+    for v in data.get("verdicts") or []:
+        try:
+            vmap[int(v.get("i"))] = v
+        except (TypeError, ValueError):
+            continue
+    out = {}
+    for n, (key, k, _) in enumerate(flat):
+        out.setdefault(key, {})[k] = vmap.get(n)
+    return out
 
 
 # 各家模型给的题型名不统一（vocabulary / main_idea / inference ...），统一压回四个标准值，
@@ -419,22 +482,31 @@ def _usable(it):
 
 
 def build(article, have=None):
-    """只补缺失的套别，一次只出一套——免费通道额度很紧，这样才能多覆盖几篇。"""
+    """补缺失的套别：缺的几组一次要回来，各组独立验收，哪组不合格只丢哪组。
+
+    覆盖面靠 todo 的排序保证（先补一篇都没题的），不靠这里「只出一套」。
+    """
     sets = dict(have or {})
-    for key in ("cet6", "ielts"):
-        if key in sets:
-            continue
-        items = [it for it in (gen_set(article, key, sets.get("cet6", {}).get("items") if key == "ielts" else None) or [])
-                 if _usable(it)]
-        if not items:
+    need = [k for k in SETS if k not in sets]
+    if not need:
+        return None
+    got = gen_both(article, need)
+    raw = {}
+    for key in need:
+        items = [it for it in (got.get(key) or []) if _usable(it)]
+        if items:
+            raw[key] = items
+        else:
             print(f"    {key}: 生成失败", flush=True)
-            continue
-        clean = sanitize(article, items, verify(article, items) if need_verify() else {})
+    if not raw:
+        return None
+    verdicts = verify_groups(article, raw) if need_verify() else {}
+    for key, items in raw.items():
+        clean = sanitize(article, items, verdicts.get(key) or {})
         if len(clean) < 4:
             print(f"    {key}: 校验后只剩 {len(clean)} 题，丢弃", flush=True)
             continue
         sets[key] = {"label": SETS[key]["label"], "items": clean}
-        break
     if not sets:
         return None
     return {"a": article["id"], "t": article["title"], "sets": sets}
@@ -474,6 +546,7 @@ gen_quiz.py — 给还没出题的文章生成读后自测题（两套：六级�
     LLM_KEY     单 key 的老写法（配合 LLM_MODEL / LLM_BASE）
     FREE_LLM    1=启用免费通道（默认开），0=只用付费池
     QUIZ_LIMIT  每轮最多出几篇，默认 20
+    GEN_WORKERS 并行路数上限，默认 4（不超过可用通道数，只有一条通道时自动串行）
 """
 
 
@@ -523,27 +596,62 @@ def main():
     if LIMIT:
         todo = todo[:LIMIT]
 
-    made = 0
-    for n, a in enumerate(todo, 1):
-        if all(c["name"] in _DEAD for c in chans):
-            print("所有通道额度已用尽，本次提前结束（已生成的部分已落盘）", flush=True)
-            break
-        print(f"[{n}/{len(todo)}] {a['title'][:60]}", flush=True)
-        q = build(a, (quizzes.get(a["id"]) or {}).get("sets"))
-        if q:
-            quizzes[a["id"]] = q
-            made += 1
-            fails.pop(a["id"], None)
-            emit_quizzes(quizzes)          # 每篇落盘一次，中途失败也不白干
-        elif _QUOTA_OUT[0]:
-            # 额度/限速耗尽：这条不是文章的错，本轮直接收工，别把好文章记进黑名单
-            print("    额度或限速耗尽，本轮提前收工（这次失败不计入黑名单）", flush=True)
-            break
-        else:
-            fails[a["id"]] = fails.get(a["id"], 0) + 1
-            save_fails(fails)
-        time.sleep(1)
+    # 并行：一个通道一条线程，各自走自己的间隔，互不排队。
+    # 通道只有一个时自动退化成串行，行为和以前完全一样。
+    workers = max(1, min(len(chans), MAX_WORKERS, len(todo)))
+    share = [[] for _ in range(workers)]
+    for i, c in enumerate(chans):
+        share[i % workers].append(c)
+    if workers > 1:
+        print(f"并行 {workers} 路：" + " | ".join("→".join(c["name"] for c in g) for g in share), flush=True)
 
+    todo_q = queue.Queue()
+    for n, a in enumerate(todo, 1):
+        todo_q.put((n, a))
+
+    state = {"made": 0, "stop": False}
+    lock = threading.Lock()
+
+    def worker(my_chans):
+        _TL.chans = my_chans
+        while not state["stop"]:
+            try:
+                n, a = todo_q.get_nowait()
+            except queue.Empty:
+                return
+            with lock:
+                print(f"[{n}/{len(todo)}] {a['title'][:60]}", flush=True)
+            try:
+                q = build(a, (quizzes.get(a["id"]) or {}).get("sets"))
+            except Exception as e:
+                # 单篇出问题不能带倒整批（2026-12-11 的 KeyError 就是这么丢掉一整轮的）
+                with lock:
+                    print(f"    {a['id']} 出题异常 {type(e).__name__}: {e}", flush=True)
+                q = None
+            with lock:
+                if q:
+                    quizzes[a["id"]] = q
+                    state["made"] += 1
+                    fails.pop(a["id"], None)
+                    print(f"    ✓ {a['title'][:28]}… 拿到 {len(q['sets'])} 套", flush=True)
+                    if state["made"] % 3 == 0:
+                        emit_quizzes(quizzes)      # 全量重写只在锁内做，几路并行不会互踩
+                elif _QUOTA_OUT[0]:
+                    # 额度/限速耗尽：不是文章的错，别把好文章记进黑名单
+                    print("    额度或限速耗尽，本轮提前收工（这次失败不计入黑名单）", flush=True)
+                    state["stop"] = True
+                else:
+                    fails[a["id"]] = fails.get(a["id"], 0) + 1
+                    save_fails(fails)
+            time.sleep(1)
+
+    threads = [threading.Thread(target=worker, args=(g,), daemon=True) for g in share]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    made = state["made"]
     i_kb, q_kb = emit_quizzes(quizzes)
     save_run_log(len(todo), made, len(quizzes))
     print(f"\ngenerated {made} | total {len(quizzes)} | index {round(i_kb/1024)}KB | shards {round(q_kb/1024)}KB")
