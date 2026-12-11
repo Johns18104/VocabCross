@@ -1,10 +1,14 @@
 name: quiz-gen
 
 # 出题单独跑，不和抓取绑在一起。
-# 节奏按「稳态需求」定，不按欠账期定：每天新增 15 篇 → 只需 30 套/天（约 75 分钟）。
-# 所以一天两轮（北京 08:30 / 20:30），每轮最多 60 套、超时 200 分钟：
-# 欠账期两轮就能吃掉一百多套，稳态时 todo 很快做完、几十秒就退出。
-# 一套约 2.5 分钟（生成 + 复核各一次调用），60 套 ≈ 150 分钟，留了余量。
+# 节奏按「稳态需求」定，不按欠账期定：每天新增 15 篇 → 只需 30 套/天。
+# 所以一天两轮（北京 08:30 / 20:30），每轮最多 60 套。
+#
+# 为什么拆成 20 篇 × 3 轮、每轮都提交：实测单篇 4~5 分钟（生成一次 + 复核一次，
+# 免费通道两次调用至少隔 FREE_GAP 秒，加上模型自身排队与限速重试），
+# 60 篇要 4 小时以上，必然撞上 job 上限。而写回仓库是最后一步，
+# 被砍就是整轮白干——2026-12-11 当场验证过。拆成小批、每批收尾即同步，
+# 中途怎么停，前面做完的都留在仓库里。
 # 免费通道的额度/限速不会硬跑：脚本自己提前收工，并把「额度耗尽」和「题目不合格」分开记。
 # 注意：GitHub 的定时器不保证准点、偶尔整轮被吞，所以本机还有一个兜底看门狗
 # （tools/watch_quiz.sh + launchd），发现该跑没跑就手动 dispatch 一次。
@@ -28,7 +32,7 @@ concurrency:
 jobs:
   quiz:
     runs-on: ubuntu-latest
-    timeout-minutes: 200
+    timeout-minutes: 320
 
     steps:
       - name: Checkout
@@ -46,8 +50,9 @@ jobs:
           DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: bash tools/load_data_repo.sh
 
-      # 只要标准库，不用装依赖
-      - name: Generate quiz
+      # 每轮 20 篇：按 4~5 分钟/篇约 80~100 分钟，三轮都做完仍在 320 分钟内；
+      # 就算第三轮被砍，前两轮的 40 套已经提交进仓库了。
+      - name: Generate quiz (3 轮 × 20 篇，每轮提交)
         env:
           # 模型池：多个免费厂商的 key 一起放进来，一把额度用完自动换下一把
           LLM_POOL: ${{ secrets.LLM_POOL }}
@@ -57,17 +62,14 @@ jobs:
           LLM_MODEL: ${{ vars.LLM_MODEL || 'glm-4-flash' }}
           FREE_LLM: "1"
           FREE_GAP: "12"
-          # 一篇只出一套题，所以一轮 20 篇 = 20 套 ≈ 40 次调用
-          QUIZ_LIMIT: "60"
-        run: python gen_quiz.py
-
-      - name: Reindex (不提交到公开仓库)
-        # 索引是一行 JSON 整体重写，本地重建一遍再同步，避免拿旧的 index 覆盖私有仓库。
-        run: python gen_quiz.py --reindex
-
-      # 题库同样不进公开仓库，同步一份到私有数据仓库供云端取数
-      - name: Sync data to private repo
-        env:
+          QUIZ_LIMIT: "20"
           DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: |
-          bash tools/sync_data_repo.sh "quiz: $(date -u +%Y-%m-%dT%H:%M)"
+          set -o pipefail
+          for i in 1 2 3; do
+            echo "===== 第 $i/3 轮（每轮 20 篇）====="
+            python gen_quiz.py
+            # 索引是一行 JSON 整体重写，本地重建一遍再同步，避免拿旧的 index 覆盖私有仓库
+            python gen_quiz.py --reindex
+            bash tools/sync_data_repo.sh "quiz: $(date -u +%Y-%m-%dT%H:%M) r$i"
+          done
