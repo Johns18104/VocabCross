@@ -308,7 +308,7 @@ def gen_set(article, key, prev_items):
     body = "\n\n".join(article["body"])[:9000]
     avoid = ""
     if prev_items:
-        stems = "\n".join(f"- {it['stem']}" for it in prev_items)
+        stems = "\n".join(f"- {it.get('stem') or ''}" for it in prev_items)
         avoid = ("\n同一篇文章还会出另一套题，下面这些题目已经出过，你的新题不得与它们考同一个点"
                  "（同一个句子可以，但要换个角度）：\n" + stems + "\n")
 
@@ -339,8 +339,10 @@ def gen_set(article, key, prev_items):
 
 def verify(article, items):
     body = "\n\n".join(article["body"])[:9000]
-    payload = [{"i": k, "stem": it["stem"], "options": it["options"],
-                "answer": it["answer"], "evidence": it["evidence"]} for k, it in enumerate(items)]
+    # 模型偶尔漏字段（实测漏 evidence），这里必须用 get：一个残缺的 item 不能让整轮出题崩掉
+    payload = [{"i": k, "stem": it.get("stem") or "", "options": it.get("options") or [],
+                "answer": it.get("answer"), "evidence": it.get("evidence") or ""}
+               for k, it in enumerate(items)]
     user = f"""文章正文：
 {body}
 
@@ -406,13 +408,24 @@ def sanitize(article, items, verdicts):
     return ok
 
 
+def _usable(it):
+    """模型刚回来的题先粗筛一遍：缺字段的不用送去复核，省一次调用。"""
+    if not isinstance(it, dict):
+        return False
+    return (bool((it.get("stem") or "").strip())
+            and len([o for o in (it.get("options") or []) if str(o).strip()]) == 4
+            and isinstance(it.get("answer"), int) and 0 <= it["answer"] <= 3
+            and bool((it.get("evidence") or "").strip()))
+
+
 def build(article, have=None):
     """只补缺失的套别，一次只出一套——免费通道额度很紧，这样才能多覆盖几篇。"""
     sets = dict(have or {})
     for key in ("cet6", "ielts"):
         if key in sets:
             continue
-        items = gen_set(article, key, sets.get("cet6", {}).get("items") if key == "ielts" else None)
+        items = [it for it in (gen_set(article, key, sets.get("cet6", {}).get("items") if key == "ielts" else None) or [])
+                 if _usable(it)]
         if not items:
             print(f"    {key}: 生成失败", flush=True)
             continue
