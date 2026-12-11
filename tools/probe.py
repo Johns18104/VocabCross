@@ -56,7 +56,8 @@ else:
 
 # 某个厂商挂了，往往只是那个型号在拥塞（Gemini 的 503 就是按型号算的）。
 # 用池里已有的同厂商 key 顺手把备选型号也试一遍，不用再多配 secret。
-GEMINI_ALT = ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.3-flash",
+# 已剔除 gemini-3.3-flash：实测 404 模型不存在，探一次白等
+GEMINI_ALT = ["gemini-3.6-flash", "gemini-3.8-flash",
               "gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-flash-latest"]
 for it in pool_entries:
     if "generativelanguage.googleapis.com" in str(it.get("base", "")):
