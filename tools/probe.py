@@ -46,7 +46,9 @@ if raw:
     try:
         pool_entries = json.loads(raw)
         for i, it in enumerate(pool_entries):
-            out.append(probe(f"pool#{i + 1}", it.get("base", ""), it.get("model", ""), it.get("key", "")))
+            # 名字里带上型号：只暴露模型名，不含 key，看结果才知道是哪一条满了
+            out.append(probe(f"pool#{i + 1} {it.get('model', '')}",
+                             it.get("base", ""), it.get("model", ""), it.get("key", "")))
     except Exception as e:
         out.append({"name": "LLM_POOL", "ok": False, "error": f"解析失败：{e}"})
 else:
