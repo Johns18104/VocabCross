@@ -20,6 +20,20 @@
     ielts: { 科技: 15, 科学: 30, 社会: 20, 经济: 10, 环境: 15, 健康: 10 },
   };
 
+  /* 难度说明：数字和 fetch.py 的分档口径一致——按「每 100 词里查不到的词数」算，
+     2026-12 库里实测三档中位数约 9 / 12 / 16。改口径时这句要跟着改。 */
+  const LVL_TIP = `<span class="qmwrap">
+    <button class="qm" type="button" data-qm aria-label="难度说明">?</button>
+    <span class="qmtip" role="tooltip">
+      <span class="qt-h">这三档怎么分出来的</span>
+      按文中「查不到的生词」多少分档，数字是每 100 词大约有几个：
+      <span class="qt-row"><i>B1</i><span>约 9 个，读得下去，适合每天保量。</span></span>
+      <span class="qt-row"><i>B2</i><span>约 12 个，要边读边查，六级和考研的主战场。</span></span>
+      <span class="qt-row"><i>C1</i><span>约 16 个，接近原刊，雅思 7 分以上更顺。</span></span>
+      用的是国际通用的 CEFR 六级制（A1–C2），外刊基本落在 B1–C1，所以只留这三档。
+      拿不准就从 B2 开始，系统会按你近一周的查词率自动升降一档。
+    </span></span>`;
+
   const defaultSettings = () => ({
     purpose: "cet6", level: "B2", minutes: 10,
     weights: { ...PRESET.cet6 },
@@ -273,8 +287,12 @@
         full = (fresh.articles || []).find((x) => x.id === a.id);
       }
     }
-    if (full) Object.assign(a, full);
-    else a._tried = true;
+    // 分片里也存了一份元数据，但它是抓取当时的快照。难度/考试标签回填后
+    // 只有 index.json 是新的，所以这里只取正文，元数据一律以索引为准。
+    if (full) {
+      if (full.body) a.body = full.body;
+      if (full.excerpt != null) a.excerpt = full.excerpt;
+    } else a._tried = true;
     return a;
   }
 
@@ -451,6 +469,7 @@
         <div class="seg" id="segLevel">
           ${["B1", "B2", "C1"].map((l) => `<button data-v="${l}" class="${S.level === l ? "on" : ""}">${l}</button>`).join("")}
         </div>
+        ${LVL_TIP}
         <div class="seg" id="segMin">
           ${[5, 10, 15, 20, 30].map((m) => `<button data-v="${m}" class="${S.minutes === m ? "on" : ""}">${m} 分</button>`).join("")}
         </div>
@@ -721,6 +740,7 @@
     const hls = HL[id] || [];
     document.body.innerHTML = `${navBar("")}
     <div class="reader">
+      <a class="rback" href="#/"><span>←</span>回首页</a>
       <div class="rhead">
         <h1>${esc(a.title)}</h1>
         <div class="meta">
@@ -1432,11 +1452,11 @@ ${cfg.hint}
         <div class="hint">切换用途会把下面的题材配比重置成对应预置。</div>
       </div>
       <div class="field">
-        <label>难度</label>
+        <label>难度${LVL_TIP}</label>
         <div class="seg" id="sLevel">
           ${["B1", "B2", "C1"].map((l) => `<button data-v="${l}" class="${S.level === l ? "on" : ""}">${l}</button>`).join("")}
         </div>
-        <div class="hint">B1 生词率约 5%，B2 约 8–10%，C1 约 12% 以上。近一周查词率会自动微调推荐（大于 8% 降一档，小于 3% 升一档）。</div>
+        <div class="hint">近一周查词率高于 8% 会自动降一档，低于 3% 升一档。</div>
       </div>
       <div class="field">
         <label>每天读多久</label>
@@ -1543,6 +1563,13 @@ ${cfg.hint}
     t.textContent = msg; t.classList.add("show");
     clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("show"), 1900);
   }
+
+  /* 难度问号：移动端没有 hover，点一下开合，点别处收起 */
+  document.addEventListener("click", (e) => {
+    const q = e.target.closest("[data-qm]");
+    $$(".qmwrap.open").forEach((w) => { if (!q || w !== q.parentElement) w.classList.remove("open"); });
+    if (q) { e.preventDefault(); q.parentElement.classList.toggle("open"); }
+  });
 
   applyTheme();
   applyLayout();

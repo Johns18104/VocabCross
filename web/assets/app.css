@@ -66,6 +66,30 @@ nav a.on{color:var(--accent);background:var(--accent-soft);font-weight:500}
 .seg button.on{background:var(--card);color:var(--ink);font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.06)}
 .tagline{font-size:12.5px;color:var(--ink3);margin-left:auto}
 
+/* 难度旁边的带圈问号：悬停/聚焦/点一下都能出说明，移动端没有 hover */
+.qmwrap{position:relative;display:inline-flex;align-items:center;flex:0 0 auto;vertical-align:middle}
+.controls .qmwrap{margin-left:-5px}
+.field label .qmwrap{margin-left:3px;margin-top:-2px}
+.qm{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;
+  padding:0;border-radius:50%;border:1px solid var(--ink3);background:transparent;
+  color:var(--ink3);font-size:10.5px;font-weight:600;line-height:1;cursor:help;user-select:none}
+.qm:hover,.qm:focus-visible{color:var(--ink);border-color:var(--ink);outline:none}
+.qmtip{position:absolute;z-index:60;left:-10px;top:calc(100% + 9px);width:min(76vw,320px);
+  background:var(--card);border:1px solid var(--line);border-radius:10px;
+  box-shadow:0 8px 28px rgba(0,0,0,.12);padding:12px 14px;
+  font-size:12.5px;line-height:1.75;color:var(--ink2);text-align:left;font-weight:400;
+  opacity:0;visibility:hidden;transform:translateY(-4px);transition:.14s;pointer-events:none}
+.qmtip b{color:var(--ink);font-weight:600}
+.qmtip .qt-h{display:block;margin-bottom:6px;color:var(--ink);font-weight:600;font-size:12.5px}
+.qmtip .qt-row{display:flex;gap:7px;margin:2px 0}
+.qmtip .qt-row i{flex:0 0 26px;font-style:normal;color:var(--accent);font-weight:600}
+.qmtip::before{content:"";position:absolute;left:16px;top:-5px;width:8px;height:8px;
+  background:var(--card);border-left:1px solid var(--line);border-top:1px solid var(--line);
+  transform:rotate(45deg)}
+.qmwrap:hover .qmtip,.qmwrap:focus-within .qmtip,.qmwrap.open .qmtip{
+  opacity:1;visibility:visible;transform:translateY(0)}
+@media(max-width:640px){.qmtip{left:auto;right:-8px}.qmtip::before{left:auto;right:14px}}
+
 /* 接着上次 */
 .resume{display:flex;align-items:center;gap:12px;margin:18px 0 2px;padding:13px 16px;background:var(--card);
   border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:var(--radius);flex-wrap:wrap;transition:.15s}
@@ -106,6 +130,12 @@ html[data-theme="dark"] .chip.warn{background:#3a2a1b;color:#d39a63}
 html[data-rdw="mid"]{--rdw:760px}
 html[data-rdw="full"]{--rdw:none;--rdpad:clamp(14px,1.6vw,32px)}
 .rhead{margin-bottom:26px;border-bottom:1px solid var(--line);padding-bottom:22px}
+/* 阅读页返回入口：顶部栏的「今日」在长文里滚没了，这里给个明确的回首页 */
+.rback{display:inline-flex;align-items:center;gap:5px;margin:0 0 18px;padding:5px 11px 5px 9px;
+  font-size:12.5px;color:var(--ink2);background:var(--card);border:1px solid var(--line);
+  border-radius:999px;transition:.15s}
+.rback:hover{color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}
+.rback span{font-size:14px;line-height:1}
 .rhead h1{font-family:var(--serif);font-size:clamp(27px,2.5vw,40px);line-height:1.32;margin:0 0 14px;font-weight:600;letter-spacing:-.4px}
 .rhead .meta{gap:10px}
 .rtools{display:flex;gap:6px;align-items:center;margin-top:16px;flex-wrap:wrap}

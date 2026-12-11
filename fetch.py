@@ -30,7 +30,7 @@ SHARD_DIR = os.path.join(DATA_DIR, "s")
 SHARD_BYTES = 96 * 1024
 META_KEYS = ("id", "title", "source", "source_url", "url", "authors", "published",
              "license", "license_url", "topic", "cefr", "fkgl", "fre", "words",
-             "excerpt", "coverage", "cet6_ratio", "ielts_ratio", "exam_tags")
+             "excerpt", "coverage", "cet6_ratio", "ielts_ratio", "exam_out", "exam_tags")
 LEX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lexicon.json")
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -57,17 +57,6 @@ SOURCES = {
             "https://theconversation.com/us/education/articles.atom",
             "https://theconversation.com/us/science/articles.atom",
             "https://theconversation.com/us/politics-society/articles.atom",
-        ],
-    },
-    "voa": {
-        "name": "VOA Learning English",
-        "site": "https://learningenglish.voanews.com",
-        "license": "Public domain (U.S. Government work)",
-        "license_url": "https://www.voanews.com/p/5996.html",
-        "no_excerpt": True,
-        "feeds": [
-            "https://learningenglish.voanews.com/api/zmgqoe$mopqtm",
-            "https://learningenglish.voanews.com/api/zkpqoe$mop",
         ],
     },
     "gv": {
@@ -149,6 +138,36 @@ SUF = [("ies", "y"), ("ves", "f"), ("es", ""), ("s", ""), ("ed", ""), ("ed", "e"
        ("ing", ""), ("ing", "e"), ("ly", ""), ("er", ""), ("est", ""), ("er", "e"),
        ("iest", "y"), ("ier", "y")]
 
+# 派生后缀：demonstration 和 demonstrate 词干都是 demonstr，靠这个才能对上，
+# 否则 -tion / -ment 系的学术词全被算成超纲词，超纲率会虚高一大截。
+DERIV = ("ational", "ation", "ition", "ction", "sion", "tion", "ment", "ness", "ity",
+         "ance", "ence", "able", "ible", "ally", "ial", "ical", "al", "ic", "ous",
+         "ive", "ate", "ise", "ize", "ful", "less", "ism", "ist", "ly")
+
+# 不规则动词 / 名词复数，后缀规则处理不了，只能列表
+IRREG = {
+    "said": "say", "been": "be", "was": "be", "were": "be", "has": "have", "had": "have",
+    "made": "make", "took": "take", "taken": "take", "went": "go", "gone": "go",
+    "came": "come", "saw": "see", "seen": "see", "gave": "give", "given": "give",
+    "found": "find", "thought": "think", "told": "tell", "became": "become",
+    "left": "leave", "felt": "feel", "brought": "bring", "began": "begin",
+    "begun": "begin", "kept": "keep", "held": "hold", "wrote": "write",
+    "written": "write", "stood": "stand", "heard": "hear", "meant": "mean",
+    "met": "meet", "ran": "run", "paid": "pay", "sat": "sit", "spoke": "speak",
+    "spoken": "speak", "led": "lead", "grew": "grow", "grown": "grow",
+    "lost": "lose", "fell": "fall", "fallen": "fall", "sent": "send",
+    "built": "build", "understood": "understand", "drew": "draw", "drawn": "draw",
+    "broke": "break", "broken": "break", "spent": "spend", "rose": "rise",
+    "risen": "rise", "drove": "drive", "driven": "drive", "bought": "buy",
+    "wore": "wear", "worn": "wear", "chose": "choose", "chosen": "choose",
+    "ate": "eat", "eaten": "eat", "drank": "drink", "drunk": "drink",
+    "sang": "sing", "sung": "sing", "threw": "throw", "thrown": "throw",
+    "caught": "catch", "taught": "teach", "fought": "fight", "sought": "seek",
+    "slept": "sleep", "dealt": "deal", "dug": "dig", "hung": "hang",
+    "struck": "strike", "children": "child", "people": "person", "men": "man",
+    "women": "woman", "mice": "mouse", "feet": "foot", "teeth": "tooth",
+}
+
 
 # ---------- 文本工具 ----------
 
@@ -197,47 +216,119 @@ def clean(s):
 
 # ---------- 难度：考试词表覆盖率 ----------
 
+# 各考试「大纲外词汇」的容忍上限（超纲率）。
+# 口径：一个词既不在通用高频 3000 词里，也不在该考试及其以下级别的词表里，就算超纲。
+# 阈值按「读 100 词碰到几个生词」的经验值定：四级 6、六级 9、考研 11、雅思/托福 12。
+# 定得偏宽松，因为外刊里专有名词多，卡太严会把整库判成谁都读不了。
+EXAM_OUT = (("cet4", 1, 0.060, "四级"), ("cet6", 3, 0.090, "六级"),
+            ("ky", 7, 0.110, "考研"), ("ielts", 11, 0.120, "雅思"),
+            ("toefl", 19, 0.120, "托福"))
+
+
+def _stems(w):
+    """一个词可能的所有词干，用来把派生词和原词对上。
+
+    demonstration 的 -ation、demonstrate 的 -ate 都要能剥到 demonstr。
+    """
+    out = {w}
+    core = w[:-1] if w.endswith("e") and len(w) > 4 else w
+    out.add(core)
+    for b in (w, core):
+        for suf in DERIV:
+            if b.endswith(suf) and len(b) - len(suf) >= 4:
+                out.add(b[: -len(suf)])
+    return out
+
+
 class Lexicon:
     def __init__(self, path):
         d = json.load(open(path, encoding="utf-8"))
         self.words = set(d["words"])
         self.tags = {k: v for k, v in d["tags"].items()}
+        # 通用基础词（中考 + 高考大纲词 + 功能词），有它才能把 the / apple 这种
+        # 基础词和四级大纲里的新增词分开，否则「超纲率」会算得离谱。
+        self.base = set(d.get("base") or ())
+        # 词干 -> 该词干下所有词的 tag 并集 / 是否有基础词
+        self.stem_mask, self.stem_base = {}, set()
+        for w, m in self.tags.items():
+            for s in _stems(w):
+                self.stem_mask[s] = self.stem_mask.get(s, 0) | m
+        for w in self.base:
+            self.stem_base.update(_stems(w))
+        for s in self.stem_base:      # 基础词也算「已知」，给它补上 tag 位 0 的占位
+            self.stem_mask.setdefault(s, 0)
 
-    def lemma(self, w):
-        w = w.lower()
-        if w in self.words:
-            return w
+    def forms(self, w):
+        """一个词可能对应的所有词典原形（含自身、去所有格、不规则、后缀还原）。
+
+        ECDICT 把 scientists 单列了一条、只标了 ielts，而 scientist 才是
+        标全的那条。只认第一个原形会漏，所以这里全收进来取并集。
+        """
+        out = {w}
+        if w.endswith("'s") and len(w) > 3:
+            out.add(w[:-2])
+        if w in IRREG:
+            out.add(IRREG[w])
         for a, b in SUF:
             if w.endswith(a) and len(w) - len(a) >= 3:
                 c = w[: len(w) - len(a)] + b
-                if c in self.words:
-                    return c
-                if len(c) > 3 and c[-1] == c[-2] and c[:-1] in self.words:
-                    return c[:-1]
+                out.add(c)
+                if len(c) > 3 and c[-1] == c[-2]:
+                    out.add(c[:-1])
+        return out
+
+    def lemma(self, w):
+        w = w.lower().replace("\u2019", "'")
+        for c in self.forms(w):
+            if c in self.words:
+                return c
         return None
 
+    def analyse(self, w):
+        """返回 (tag 位掩码, 是否基础词)"""
+        w = w.lower().replace("\u2019", "'")
+        mask, is_base = 0, False
+        for c in self.forms(w):
+            mask |= self.tags.get(c, 0)
+            if c in self.base:
+                is_base = True
+        if not mask and not is_base:
+            for s in _stems(w):
+                if s in self.stem_mask:
+                    mask |= self.stem_mask[s]
+                if s in self.stem_base:
+                    is_base = True
+        return mask, is_base
+
     def score(self, text):
-        toks = [t.lower() for t in re.findall(r"[A-Za-z][A-Za-z'\-]*", text)]
+        # 缩写先展开，否则 we've / don't 里的残片会被当成生词
+        t2 = re.sub(r"['\u2019](ve|re|ll|d|m)\b", r" \1", text, flags=re.I)
+        t2 = re.sub(r"n['\u2019]t\b", " not", t2, flags=re.I)
+        toks = [t.lower() for t in re.findall(r"[A-Za-z][A-Za-z'\u2019\-]*", t2)]
         n = len(toks) or 1
         hit = c6 = il = 0
+        out = {k: 0 for k, _, _, _ in EXAM_OUT}
         for t in toks:
-            l = self.lemma(t)
-            if l:
+            m, is_base = self.analyse(t)
+            if m or is_base:
                 hit += 1
-                m = self.tags.get(l, 0)
                 if m & 2:
                     c6 += 1
                 if m & 8:
                     il += 1
+            for k, lowmask, _, _ in EXAM_OUT:
+                if not (is_base or (m & lowmask)):
+                    out[k] += 1
         cov = hit / n
-        cefr = "B1" if cov >= 0.930 else ("B2" if cov >= 0.885 else "C1")
-        tags = []
-        if c6 / n > 0.055:
-            tags.append("六级")
-        if il / n > 0.05:
-            tags.append("雅思")
+        # 覆盖率（文中能在 4.3 万词表里查到的词的比例）分档。
+        # 阈值是 2026-12 按库里 188 篇的实测分布校准的：p70≈0.944、p20≈0.905，
+        # 大致对应 B1 三成 / B2 五成 / C1 两成。
+        cefr = "B1" if cov >= 0.945 else ("B2" if cov >= 0.905 else "C1")
+        ratios = {k: round(out[k] / n, 3) for k, _, _, _ in EXAM_OUT}
+        tags = [name for k, _, th, name in EXAM_OUT if ratios[k] <= th]
         return {"coverage": round(cov, 3), "cet6_ratio": round(c6 / n, 3),
-                "ielts_ratio": round(il / n, 3), "cefr": cefr, "exam_tags": tags}
+                "ielts_ratio": round(il / n, 3), "cefr": cefr,
+                "exam_out": ratios, "exam_tags": tags}
 
 
 # ---------- 抓取 ----------
