@@ -1,0 +1,83 @@
+{
+  "when": "2026-12-11T04:37:56Z",
+  "results": [
+    {
+      "name": "pool#1 Qwen/Qwen3.8-Flash-Next",
+      "model": "Qwen/Qwen3.8-Flash-Next",
+      "ok": true,
+      "secs": 2.7,
+      "reply": "{\"ok\":1}"
+    },
+    {
+      "name": "pool#2 gemini-3.6-flash",
+      "model": "gemini-3.6-flash",
+      "ok": true,
+      "secs": 7.3,
+      "reply": "{\"ok\": 1}"
+    },
+    {
+      "name": "pool#3 gemini-3.1-flash-lite",
+      "model": "gemini-3.1-flash-lite",
+      "ok": true,
+      "secs": 0.4,
+      "reply": "{\"ok\": 1}"
+    },
+    {
+      "name": "pool#4 glm-4-flash-250414",
+      "model": "glm-4-flash-250414",
+      "ok": true,
+      "secs": 1.5,
+      "reply": "{\"ok\":1}"
+    },
+    {
+      "name": "pool#5 THUDM/GLM-4-9B-0414",
+      "model": "THUDM/GLM-4-9B-0414",
+      "ok": true,
+      "secs": 1.5,
+      "reply": "{\"ok\":1}"
+    },
+    {
+      "name": "gemini-alt",
+      "model": "gemini-3.6-flash",
+      "ok": false,
+      "secs": 0.2,
+      "status": 429,
+      "error": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \\n* Quota exceed"
+    },
+    {
+      "name": "gemini-alt",
+      "model": "gemini-3.8-flash",
+      "ok": true,
+      "secs": 27.8,
+      "reply": "{\"ok\": 1}"
+    },
+    {
+      "name": "gemini-alt",
+      "model": "gemini-3.1-flash-lite",
+      "ok": true,
+      "secs": 14.2,
+      "reply": "{\"ok\": 1}"
+    },
+    {
+      "name": "gemini-alt",
+      "model": "gemini-3-flash-preview",
+      "ok": true,
+      "secs": 1.2,
+      "reply": "{\n  \"ok\": 1\n}"
+    },
+    {
+      "name": "gemini-alt",
+      "model": "gemini-flash-latest",
+      "ok": true,
+      "secs": 50.0,
+      "reply": "{\"ok\": 1}"
+    },
+    {
+      "name": "free:pollinations",
+      "model": "openai-fast",
+      "ok": true,
+      "secs": 0.3,
+      "reply": "{\"ok\":1}"
+    }
+  ]
+}
