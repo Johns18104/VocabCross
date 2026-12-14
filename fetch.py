@@ -55,8 +55,11 @@ SOURCES = {
             "https://theconversation.com/us/health/articles.atom",
             "https://theconversation.com/us/business/articles.atom",
             "https://theconversation.com/us/education/articles.atom",
-            "https://theconversation.com/us/science/articles.atom",
-            "https://theconversation.com/us/politics-society/articles.atom",
+            # 12/12 起 us/science 与 us/politics-society 两个栏目路径改成 404（栏目下线/改名），
+            # 从 runner 实测：us/politics 通（25 条），us/science 没有替代路径，
+            # 科学稿改由全网 feed 兜（50 条，含各栏目）。
+            "https://theconversation.com/us/politics/articles.atom",
+            "https://theconversation.com/articles.atom",
         ],
     },
     "gv": {
