@@ -35,6 +35,12 @@ jobs:
           echo "--- stderr ---"; cat probe_err.txt
           exit 0
 
+      - name: Probe feeds
+        run: |
+          set +e
+          python tools/probe_feeds.py | tee feed_result.txt
+          exit 0
+
       - name: Publish to probe branch
         run: |
           git config user.name  "vocabcross-bot"

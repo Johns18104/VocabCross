@@ -22,8 +22,10 @@ on:
 permissions:
   contents: write
 
+# 两个任务都写同一个私有数据仓，必须排队：12/14 就是 daily 和 quiz 同时跑，
+# quiz 生成完要同步时发现远端已经被 daily 推多了一篇，被缩减保护拒掉、整个 job 失败。
 concurrency:
-  group: daily-feed
+  group: vocabcross-data
   cancel-in-progress: false
 
 jobs:

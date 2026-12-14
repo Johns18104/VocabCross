@@ -26,7 +26,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: quiz-gen
+  # 与 daily-feed 共用一组：两边都写私有数据仓，同时跑会互相把同步撞掉
+  group: vocabcross-data
   cancel-in-progress: false
 
 jobs:
