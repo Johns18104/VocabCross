@@ -49,6 +49,12 @@ FREE_GAP = float(os.environ.get("FREE_GAP", "12"))
 ALLOW_FREE = os.environ.get("FREE_LLM", "1") != "0"
 
 LIMIT = int(os.environ.get("QUIZ_LIMIT", "20"))
+# 题量下限：正常文章一套至少 4 题；短文章（科普短页、简讯）原文能支撑的依据句
+# 本来就不多，硬凑 4 题只会整篇丢弃——库里因此有 6 篇 NASA 短页始终没有自测。
+# 短文章放宽到 3 题，够检验「读没读懂」，也让这些文章不至于空着。
+MIN_Q = int(os.environ.get("QUIZ_MIN_Q", "4"))
+SHORT_MIN_Q = int(os.environ.get("QUIZ_SHORT_MIN_Q", "3"))
+SHORT_WORDS = int(os.environ.get("QUIZ_SHORT_WORDS", "600"))
 # 并行路数上限：实际取 min(可用通道数, 这个值)。同一条 key 开两路只会一起撞限速，
 # 所以线程数绝不超过通道数。
 MAX_WORKERS = int(os.environ.get("GEN_WORKERS", "4"))
@@ -501,10 +507,14 @@ def build(article, have=None):
     if not raw:
         return None
     verdicts = verify_groups(article, raw) if need_verify() else {}
+    words = article.get("words") or len(
+        re.findall(r"[A-Za-z][A-Za-z'-]*", "\n\n".join(article.get("body") or [])))
+    min_q = SHORT_MIN_Q if words < SHORT_WORDS else MIN_Q
     for key, items in raw.items():
         clean = sanitize(article, items, verdicts.get(key) or {})
-        if len(clean) < 4:
-            print(f"    {key}: 校验后只剩 {len(clean)} 题，丢弃", flush=True)
+        if len(clean) < min_q:
+            print(f"    {key}: 校验后只剩 {len(clean)} 题（下限 {min_q}，原文 {words} 词），丢弃",
+                  flush=True)
             continue
         sets[key] = {"label": SETS[key]["label"], "items": clean}
     if not sets:
@@ -547,6 +557,9 @@ gen_quiz.py — 给还没出题的文章生成读后自测题（两套：六级�
     FREE_LLM    1=启用免费通道（默认开），0=只用付费池
     QUIZ_LIMIT  每轮最多出几篇，默认 20
     GEN_WORKERS 并行路数上限，默认 4（不超过可用通道数，只有一条通道时自动串行）
+    QUIZ_MIN_Q     一套题的下限，默认 4
+    QUIZ_SHORT_MIN_Q / QUIZ_SHORT_WORDS
+                原文不到 QUIZ_SHORT_WORDS 词（默认 600）时，下限放宽到 QUIZ_SHORT_MIN_Q（默认 3）
 """
 
 
